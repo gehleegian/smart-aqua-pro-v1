@@ -55,6 +55,16 @@ import {
   type NotificationSender,
 } from './notifications.js';
 import { generateReportForMember, generateScheduledReports, type ReportDependencies } from './reports/generate.js';
+import { sendEmail as sendEmailCore, type SendEmailOptions } from './email/sendEmail.js';
+import { renderEmail } from './email/layout.js';
+import {
+  AuthEmailError,
+  checkActionLinkCore,
+  markActionLinkUsedCore,
+  requestPasswordResetCore,
+  sendVerificationEmailCore,
+  type AuthEmailDependencies,
+} from './email/authEmails.js';
 
 // Must run before any function below is defined (docs/migration-live.md §2).
 setGlobalOptions({ region: FUNCTIONS_REGION });
@@ -244,6 +254,102 @@ export const revokeUserAccount = onCall<CallableData>(
 // functions/.secret.local (gitignored). Never commit it.
 const claimCodePepper = defineSecret('CLAIM_CODE_PEPPER');
 
+// Brevo transactional email (Task 1A). Set with
+// `firebase functions:secrets:set BREVO_API_KEY`; the emulator reads
+// functions/.secret.local. The sender must be a verified Brevo sender.
+const brevoApiKey = defineSecret('BREVO_API_KEY');
+const mailFromName = defineString('SMARTAQUA_MAIL_FROM_NAME', {
+  default: 'SmartAqua Pro',
+  description: 'Display name on SmartAqua Pro emails.',
+});
+// Empty default so emulators load; sendEmail refuses to send until it is set.
+const mailFromEmail = defineString('SMARTAQUA_MAIL_FROM_EMAIL', {
+  default: '',
+  description: 'Verified Brevo sender address for SmartAqua Pro emails.',
+});
+// Base URL of the web app's /auth/action page. Only overridden for local testing.
+const appBaseUrl = defineString('SMARTAQUA_APP_URL', {
+  default: 'https://smartaqua-pro.vercel.app',
+  description: 'Public web app URL used in email action links.',
+});
+
+// Reusable sender for every SmartAqua Pro email (verification, reset, support, later temp passwords and notifications).
+function sendEmail(to: string, subject: string, html: string, text: string, options?: SendEmailOptions) {
+  return sendEmailCore(
+    { apiKey: brevoApiKey.value(), fromName: mailFromName.value(), fromEmail: mailFromEmail.value().trim() },
+    to, subject, html, text, options
+  );
+}
+
+function authEmailDependencies(): AuthEmailDependencies {
+  return {
+    auth: trustedMutationDependencies.auth,
+    firestore: dependencies.firestore,
+    send: (to, subject, html, text) => sendEmail(to, subject, html, text),
+    appBaseUrl: appBaseUrl.value(),
+  };
+}
+
+function authEmailFailure(error: unknown): never {
+  if (error instanceof HttpsError) throw error;
+  if (error instanceof AuthEmailError) throw new HttpsError(error.code, error.message);
+  logger.error('Auth email failed unexpectedly.', { error: error instanceof Error ? error.message : String(error) });
+  throw new HttpsError('internal', 'The email could not be sent.');
+}
+
+const emailCallableOptions = { ...callableOptions, secrets: [brevoApiKey] };
+
+// Signed-in, not yet verified. Contract (web + mobile): no input;
+// returns { status: 'sent' | 'already-verified' }.
+export const sendVerificationEmail = onCall<CallableData>(emailCallableOptions, async (request) => {
+  if (!request.auth) throw new HttpsError('unauthenticated', 'Authentication is required.');
+  if (request.auth.token.principalType === 'device') {
+    throw new HttpsError('permission-denied', 'Devices cannot call this operation.');
+  }
+  try {
+    const result = await sendVerificationEmailCore(authEmailDependencies(), {
+      uid: request.auth.uid,
+      email: typeof request.auth.token.email === 'string' ? request.auth.token.email : null,
+      emailVerified: request.auth.token.email_verified === true,
+    });
+    logger.info('sendVerificationEmail completed.', { actorUid: request.auth.uid, status: result.status });
+    return result;
+  } catch (error) {
+    return authEmailFailure(error);
+  }
+});
+
+// No auth (the link holder may be signed out). Contract: { t, oobCode } ->
+// { status: 'valid', mode } | { status: 'expired' | 'used' | 'invalid' }.
+export const checkActionLink = onCall<CallableData>(callableOptions, async (request) => {
+  try {
+    return await checkActionLinkCore(authEmailDependencies(), request.data ?? {});
+  } catch (error) {
+    return authEmailFailure(error);
+  }
+});
+
+// No auth. Contract: { t, oobCode } -> { status: 'marked' | 'used' | 'invalid' }.
+export const markActionLinkUsed = onCall<CallableData>(callableOptions, async (request) => {
+  try {
+    return await markActionLinkUsedCore(authEmailDependencies(), request.data ?? {});
+  } catch (error) {
+    return authEmailFailure(error);
+  }
+});
+
+// No auth. Contract (web + mobile): { email } -> always { ok: true, message }
+// unless the email is malformed (invalid-argument).
+export const requestPasswordReset = onCall<CallableData>(emailCallableOptions, async (request) => {
+  try {
+    return await requestPasswordResetCore(authEmailDependencies(), request.data ?? {}, (error) => {
+      logger.error('Password reset email failed.', { error: error instanceof Error ? error.message : String(error) });
+    });
+  } catch (error) {
+    return authEmailFailure(error);
+  }
+});
+
 function requireOrgActor(request: CallableRequest<CallableData>): OrgActor {
   if (!request.auth) {
     throw new HttpsError('unauthenticated', 'Authentication is required.');
@@ -357,6 +463,7 @@ export const queueSupportMessageEmail = onDocumentCreated(
   {
     document: 'support_threads/{threadId}/messages/{messageId}',
     retry: true,
+    secrets: [brevoApiKey],
   },
   async (event) => {
     const message = event.data?.data();
@@ -392,25 +499,36 @@ export const queueSupportMessageEmail = onDocumentCreated(
     const subject = readString(thread.subject) ?? 'Support request';
     const body = readString(message.body) ?? '';
 
-    await dependencies.firestore.collection('mail').doc(event.id).set({
-      to: [destination],
-      ...(ownerEmail ? { replyTo: ownerEmail } : {}),
-      message: {
-        subject: `[SmartAqua Pro Support] ${subject}`,
-        text: [
-          `From: ${ownerName}${ownerEmail ? ` <${ownerEmail}>` : ''}`,
-          `Ticket: ${event.params.threadId}`,
-          '',
-          body,
-          '',
-          'Reply from the SmartAqua Pro admin support inbox so the user receives an in-app notification.',
-        ].join('\n'),
-      },
+    // Retries must not resend: a delivery marker is written after a successful send.
+    const deliveryRef = dependencies.firestore.collection('email_deliveries').doc(event.id);
+    if ((await deliveryRef.get()).exists) return;
+
+    const lines = [
+      `From: ${ownerName}${ownerEmail ? ` <${ownerEmail}>` : ''}`,
+      `Ticket: ${event.params.threadId}`,
+    ];
+    const rendered = renderEmail({
+      heading: `Support request: ${subject}`,
+      paragraphs: [...lines, body],
+      footerNote: 'Reply from the SmartAqua Pro admin support inbox so the user receives an in-app notification.',
+    });
+    // Kept equal to the previous Trigger Email plain text body.
+    const text = [...lines, '', body, '', 'Reply from the SmartAqua Pro admin support inbox so the user receives an in-app notification.'].join('\n');
+    await sendEmail(
+      destination,
+      `[SmartAqua Pro Support] ${subject}`,
+      rendered.html,
+      text,
+      ownerEmail ? { replyTo: { email: ownerEmail, name: ownerName }, tags: ['support'] } : { tags: ['support'] }
+    );
+    await deliveryRef.set({
+      kind: 'support',
       supportThreadId: event.params.threadId,
       supportMessageId: event.params.messageId,
+      sentAt: Date.now(),
     });
 
-    logger.info('Support message queued for email delivery.', {
+    logger.info('Support message emailed.', {
       eventId: event.id,
       threadId: event.params.threadId,
       messageId: event.params.messageId,

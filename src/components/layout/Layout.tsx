@@ -82,6 +82,16 @@ const pages: Record<string, React.ComponentType<{ onNavigate: (page: string) => 
 };
 
 type AppPage = 'landing' | 'login' | 'signup' | 'app';
+
+// /?view=login opens the sign-in form directly (used by /auth/action's
+// "Back to sign in" link). The parameter is removed so a refresh behaves normally.
+function consumeLoginEntryParam(): boolean {
+  const url = new URL(window.location.href);
+  if (url.searchParams.get('view') !== 'login') return false;
+  url.searchParams.delete('view');
+  window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+  return true;
+}
 type ThemeMode = 'dark' | 'light';
 
 const THEME_STORAGE_KEY = 'smartAquaTheme';
@@ -199,7 +209,7 @@ export default function Layout() {
 
         if (!firebaseUser) {
           setUser(null);
-          setAppPage('landing');
+          setAppPage(consumeLoginEntryParam() ? 'login' : 'landing');
           setCurrentPage('dashboard');
           setLoadingAuth(false);
           return;

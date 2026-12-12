@@ -38,6 +38,7 @@
     "test:monitoring-parity": "node --experimental-strip-types --test tests/integration/monitoring-assessment-parity.test.mjs",
     "test:firestore-rules": "firebase emulators:exec --only firestore --project demo-smartaqua-firestore-auth \"node --test tests/firestore/firestore.rules.test.mjs\"",
     "test:email-verification": "firebase emulators:exec --only auth --project demo-smartaqua-email-verification \"node --experimental-strip-types --test tests/auth/email-verification.test.mjs\"",
+    "test:auth-emails": "npm run build:functions && firebase emulators:exec --only auth,firestore --project demo-smartaqua-auth-emails \"node --test functions/lib/test/authEmails.test.js\"",
     "dev:plan-legacy-policy": "node functions/scripts/backfillLegacyEmailVerificationPolicy.mjs",
     "test:security": "npm run test:client-contracts && npm run test:aquarium-profile && npm run test:auth-sync && npm run test:auth-sync-trigger && npm run test:trusted-mutations && npm run test:trusted-mutation-callables && npm run test:email-verification && npm run test:firestore-rules && npm run test:rtdb-rules && npm run test:org-access && npm run test:firestore-org-rules && npm run test:rtdb-org-rules",
     "test:device-heartbeat": "npm run build:functions && firebase emulators:exec --only firestore,database --project demo-smartaqua-device-heartbeat \"node --test functions/lib/test/deviceHeartbeat.test.js\"",
