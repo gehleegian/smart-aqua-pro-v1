@@ -1,21 +1,29 @@
 import {
   createUserWithEmailAndPassword,
   reload,
-  sendEmailVerification,
-  sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signOut,
   type User,
 } from 'firebase/auth';
 import { doc, setDoc } from 'firebase/firestore';
+import { httpsCallable } from 'firebase/functions';
 import { mfaFlows } from './mfaService';
 import { isMfaRequiredError } from '../utils/mfa';
-import { auth, db } from '../firebase';
+import { auth, db, functions } from '../firebase';
 import type { UserData } from '../types/user';
 import { getAuthErrorCode } from '../utils/authErrors';
 import { registerAuthAttempt, resetAuthRateLimit } from '../utils/authRateLimit';
 import { getCurrentEmailAccessState } from './emailVerificationPolicyService';
 import { getCurrentUserProfile } from './userService';
+
+// Branded emails are sent by Cloud Functions (Brevo), not Firebase's default
+// templates. Names and contracts are shared with the mobile app.
+type VerificationEmailResult = { status: 'sent' | 'already-verified' };
+
+async function sendBrandedVerificationEmail(): Promise<VerificationEmailResult['status']> {
+  const result = await httpsCallable<Record<string, never>, VerificationEmailResult>(functions, 'sendVerificationEmail')({});
+  return result.data.status;
+}
 
 export class EmailVerificationRequiredError extends Error {
   constructor() {
@@ -151,7 +159,7 @@ export async function registerUser(
       let verificationEmailSent = true;
 
       try {
-        await sendEmailVerification(firebaseUser);
+        await sendBrandedVerificationEmail();
       } catch (error) {
         // The account already exists, so this must not read as a failed signup.
         console.error('Failed to send verification email:', error);
@@ -245,9 +253,7 @@ export async function resendVerificationEmail(
         return 'already-verified';
       }
 
-      await sendEmailVerification(user);
-
-      return 'sent';
+      return await sendBrandedVerificationEmail();
     } finally {
       await signOutSafely();
     }
@@ -255,12 +261,9 @@ export async function resendVerificationEmail(
 }
 
 export async function requestPasswordReset(email: string): Promise<void> {
-  try {
-    await sendPasswordResetEmail(auth, email);
-  } catch (error) {
-    // Reported as success so the form does not reveal whether an account exists.
-    if (getAuthErrorCode(error) !== 'auth/user-not-found') {
-      throw error;
-    }
-  }
+  // The callable answers the same way whether or not the account exists, so
+  // the form does not reveal which emails have accounts.
+  await httpsCallable<{ email: string }, { ok: true; message: string }>(functions, 'requestPasswordReset')({
+    email: email.trim(),
+  });
 }

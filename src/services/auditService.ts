@@ -80,6 +80,8 @@ const ACTION_LABELS: Record<string, string> = {
   'species.create': 'Created species defaults',
   'species.update': 'Edited species defaults',
   'species.approve': 'Approved species defaults',
+  'auth.verification_email.sent': 'Was sent a verification email',
+  'auth.password_reset.requested': 'Requested a password reset',
 };
 
 export function auditActionLabel(action: string) {

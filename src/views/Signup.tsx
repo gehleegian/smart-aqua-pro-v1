@@ -9,6 +9,7 @@ import AuthShell, {
 import { registerUser } from '../services/authService';
 import { getAuthErrorMessage } from '../utils/authErrors';
 import { formatAuthRateLimitDuration, getAuthRateLimitStatus } from '../utils/authRateLimit';
+import { newPasswordError, PASSWORD_RULES_HINT } from '../utils/passwordRules';
 
 export default function Signup({
   onSignup,
@@ -48,13 +49,9 @@ export default function Signup({
       return;
     }
 
-    if (password !== confirmPassword) {
-      setError('Passwords do not match.');
-      return;
-    }
-
-    if (password.length < 6) {
-      setError('Password must be at least 6 characters.');
+    const passwordError = newPasswordError(password, confirmPassword);
+    if (passwordError) {
+      setError(passwordError);
       return;
     }
 
@@ -167,6 +164,7 @@ export default function Signup({
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Create a password"
+              aria-describedby="signup-password-hint"
               className={`${authInputClassName} pr-12`}
             />
             <button
@@ -183,6 +181,7 @@ export default function Signup({
               )}
             </button>
           </div>
+          <p id="signup-password-hint" className="mt-2 text-xs text-slate-400">{PASSWORD_RULES_HINT}</p>
         </div>
 
         <div className="mb-6">
