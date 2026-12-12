@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Ban, Building2, RotateCcw } from 'lucide-react';
+import AdminAccounts from '../components/org/AdminAccounts';
 import Badge from '../components/ui/Badge';
 import Button from '../components/ui/Button';
 import ConfirmModal from '../components/ui/ConfirmModal';
@@ -56,6 +57,7 @@ export default function Organizations() {
     <div className="space-y-6">
       {error && <StatusMessage variant="error">{error}</StatusMessage>}
       {notice && <StatusMessage variant="success">{notice}</StatusMessage>}
+      <AdminAccounts orgs={rows} onChanged={() => void load()} />
       <Card>
         <CardHeader>
           <h3 className="flex items-center gap-2 text-lg font-semibold text-white"><Building2 className="h-5 w-5 text-teal-300" aria-hidden="true" /> Organizations</h3>

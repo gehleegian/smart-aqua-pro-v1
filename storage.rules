@@ -13,6 +13,7 @@ service firebase.storage {
   match /b/{bucket}/o {
     function signedInPerson() {
       return request.auth != null
+        && request.auth.token.get('mustChangePassword', false) != true
         && request.auth.token.get('principalType', '') != 'device'
         && request.auth.token.email_verified == true;
     }

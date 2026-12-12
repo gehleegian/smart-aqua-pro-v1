@@ -36,7 +36,7 @@ function toMillis(value: unknown) {
 
 const MODULE_BY_PREFIX: Array<[string, string]> = [
   ['device.', 'device'], ['invite.', 'team'], ['member.', 'team'], ['maintenance.', 'maintenance'],
-  ['org.', 'organization'], ['rule.', 'rules'], ['species.', 'rules'], ['auth.', 'auth'],
+  ['org.', 'organization'], ['rule.', 'rules'], ['species.', 'rules'], ['auth.', 'auth'], ['account.', 'accounts'],
   ['command.', 'command'], ['aquarium.', 'aquarium'],
 ];
 
@@ -173,6 +173,10 @@ const ACTION_LABELS: Record<string, string> = {
   'command.no_response': 'Device did not acknowledge a command',
   'aquarium.thresholds.update': 'Changed thresholds',
   'aquarium.automation.update': 'Changed automation settings',
+  'account.create': 'Created an account',
+  'account.password_changed': 'Changed a temporary password',
+  'account.resend_password': 'Resent a temporary password',
+  'account.expired': 'Disabled an expired account',
 };
 
 export function auditActionLabel(action: string) {

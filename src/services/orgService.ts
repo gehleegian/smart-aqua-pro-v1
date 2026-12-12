@@ -21,6 +21,15 @@ export interface TeamMember {
   displayName: string;
   joinedAt: number;
   aquariumIds: string[];
+  /** Set while the account is still on its temporary password (Task 1B). */
+  pendingPassword: { createdBy: string; expiresAt: number } | null;
+}
+
+export interface PendingAccount {
+  uid: string;
+  name: string;
+  email: string;
+  expiresAt: number;
 }
 
 export interface PendingInvite {
@@ -97,6 +106,7 @@ export async function listTeam(orgId: string, aquariums: OrgAquariumOption[]): P
       displayName: typeof entry.get('displayName') === 'string' ? entry.get('displayName') : entry.id,
       joinedAt: Number(entry.get('joinedAt') ?? 0),
       aquariumIds: aquariums.filter((aquarium) => aquarium.caretakerIds.includes(entry.id)).map((aquarium) => aquarium.id),
+      pendingPassword: (entry.get('pendingPassword') as TeamMember['pendingPassword']) ?? null,
     }) satisfies TeamMember)
     .sort((left, right) => (left.role === right.role ? left.displayName.localeCompare(right.displayName) : left.role === 'owner' ? -1 : 1));
 }
@@ -196,4 +206,34 @@ export function inviteLink(path: string) {
 /** Loads the user's memberships into the org store (call after sign-in and after a claim/accept). */
 export async function refreshOrgContext(uid: string) {
   setMemberships(uid, await loadMemberships(uid));
+}
+
+// ---- Accounts with a temporary password (functions/src/tempAccounts.ts) -----
+
+export type CreateAccountInput = {
+  fullName: string;
+  email: string;
+  role: OrgRole;
+  orgId?: string;
+  orgName?: string;
+  aquariumIds?: string[];
+};
+
+export function createUserAccount(input: CreateAccountInput) {
+  return call<{ uid: string; orgId: string; expiresAt: number; emailSent: boolean }>('createUserAccount', input);
+}
+
+export function resendTempPassword(uid: string) {
+  return call<{ uid: string; expiresAt: number; emailSent: boolean }>('resendTempPassword', { uid });
+}
+
+/** Platform admin only (rules): every account still on a temporary password. */
+export async function listPendingAccounts(): Promise<PendingAccount[]> {
+  const snapshot = await getDocs(query(collection(db, 'users'), where('mustChangePassword', '==', true)));
+  return snapshot.docs.map((entry) => ({
+    uid: entry.id,
+    name: String(entry.get('name') ?? ''),
+    email: String(entry.get('email') ?? ''),
+    expiresAt: Number(entry.get('tempPasswordExpiresAt') ?? 0),
+  }));
 }

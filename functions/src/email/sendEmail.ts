@@ -9,6 +9,8 @@ export type MailConfig = {
   fromName: string;
   fromEmail: string;
   fetchImpl?: typeof fetch;
+  /** Functions emulator: nothing is sent; to/subject/link are logged instead. */
+  emulator?: { log?: (line: string) => void; capture?: (mail: { to: string; subject: string; text: string }) => Promise<unknown> };
 };
 
 export type SendEmailOptions = {
@@ -39,6 +41,13 @@ export async function sendEmail(
   text: string,
   options: SendEmailOptions = {}
 ): Promise<{ messageId: string | null }> {
+  if (config.emulator) {
+    if (!isEmailAddress(to)) throw new EmailDeliveryError('Recipient email address is invalid.');
+    const link = text.match(/https?:\/\/\S+/)?.[0] ?? '-';
+    (config.emulator.log ?? console.log)(`[email:emulator] to=${to} subject=${JSON.stringify(subject)} link=${link}`);
+    await config.emulator.capture?.({ to, subject, text });
+    return { messageId: null };
+  }
   if (!config.apiKey) throw new EmailDeliveryError('BREVO_API_KEY is not configured.');
   if (!isEmailAddress(config.fromEmail)) throw new EmailDeliveryError('SMARTAQUA_MAIL_FROM_EMAIL is not configured.');
   if (!isEmailAddress(to)) throw new EmailDeliveryError('Recipient email address is invalid.');

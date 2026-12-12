@@ -134,7 +134,8 @@ export async function resolveSessionProfile(firebaseUser: User): Promise<UserDat
     throw new EmailVerificationRequiredError();
   }
 
-  return resolvedProfile;
+  const { claims } = await firebaseUser.getIdTokenResult();
+  return claims.mustChangePassword === true ? { ...resolvedProfile, mustChangePassword: true } : resolvedProfile;
 }
 
 export async function endUnverifiedSession(): Promise<void> {
@@ -266,4 +267,9 @@ export async function requestPasswordReset(email: string): Promise<void> {
   await httpsCallable<{ email: string }, { ok: true; message: string }>(functions, 'requestPasswordReset')({
     email: email.trim(),
   });
+}
+
+/** Task 1B. The server revokes the session afterwards: sign in again with the new password. */
+export async function changeTempPassword(newPassword: string): Promise<void> {
+  await httpsCallable<{ newPassword: string }, { changed: true }>(functions, 'changeTempPassword')({ newPassword });
 }

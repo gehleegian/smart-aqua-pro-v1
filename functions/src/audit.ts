@@ -11,6 +11,7 @@ export type AuditStatus = 'success' | 'failed';
 export type AuditRole = 'platform_admin' | 'owner' | 'caretaker' | 'user' | 'device' | 'system';
 export type AuditModule =
   | 'auth'
+  | 'accounts'
   | 'team'
   | 'device'
   | 'command'

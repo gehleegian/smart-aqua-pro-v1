@@ -48,6 +48,7 @@ export async function POST(request: Request) {
     try { input = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch {
       throw new ClaimError(400, 'invalid-input', 'Invalid JSON request.');
     }
+    if (actor.mustChangePassword === true) throw new ClaimError(403, 'permission-denied', 'Change your temporary password first.');
     const result = await claimDevice(services, {
       uid: actor.uid, emailVerified: actor.email_verified === true, principalType: actor.principalType,
     }, input);
