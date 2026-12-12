@@ -18,6 +18,17 @@ export type SendEmailOptions = {
   tags?: string[];
 };
 
+/**
+ * The emulator transport, or undefined anywhere else: FUNCTIONS_EMULATOR is set
+ * only by the Functions emulator, so production never captures email text.
+ */
+export function emulatorTransport(
+  env: Record<string, string | undefined>,
+  capture: NonNullable<MailConfig['emulator']>['capture']
+): MailConfig['emulator'] {
+  return env.FUNCTIONS_EMULATOR === 'true' ? { capture } : undefined;
+}
+
 export class EmailDeliveryError extends Error {
   readonly status: number | null;
   constructor(message: string, status: number | null = null) {

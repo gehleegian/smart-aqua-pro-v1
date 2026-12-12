@@ -63,7 +63,7 @@ import {
   resendTempPassword as resendTempPasswordCore,
   type TempAccountDependencies,
 } from './tempAccounts.js';
-import { sendEmail as sendEmailCore, type SendEmailOptions } from './email/sendEmail.js';
+import { emulatorTransport, sendEmail as sendEmailCore, type SendEmailOptions } from './email/sendEmail.js';
 import { renderEmail } from './email/layout.js';
 import { AuthEventError, recordAuthEventCore } from './authEvents.js';
 import { recordAquariumSettingsChange } from './aquariumChanges.js';
@@ -328,9 +328,7 @@ const appBaseUrl = defineString('SMARTAQUA_APP_URL', {
 function sendEmail(to: string, subject: string, html: string, text: string, options?: SendEmailOptions) {
   // Emulator: log instead of calling Brevo; the text is kept in dev_email_outbox
   // (closed to clients by the rules) so local testers can read a temporary password.
-  const emulator = process.env.FUNCTIONS_EMULATOR === 'true'
-    ? { capture: (mail: { to: string; subject: string; text: string }) => dependencies.firestore.collection('dev_email_outbox').add({ ...mail, createdAt: Date.now() }) }
-    : undefined;
+  const emulator = emulatorTransport(process.env, (mail) => dependencies.firestore.collection('dev_email_outbox').add({ ...mail, createdAt: Date.now() }));
   return sendEmailCore(
     { apiKey: emulator ? '' : brevoApiKey.value(), fromName: mailFromName.value(), fromEmail: mailFromEmail.value().trim(), emulator },
     to, subject, html, text, options
@@ -983,7 +981,8 @@ export const logAquariumSettingsChange = onDocumentUpdated(
 //   link holder (auth optional): { type: 'email_verified' | 'password_reset_completed', t, oobCode }
 //   -> { recorded: true, auditIds: string[] } | { recorded: false, reason }
 export const recordAuthEvent = onCall<CallableData>(callableOptions, async (request) => {
-  assertPasswordChanged(request);
+  // Sign-ins on a temporary password are still logged; every other event waits.
+  if (request.data?.type !== 'login' && request.data?.type !== 'logout') assertPasswordChanged(request);
   try {
     return await recordAuthEventCore(
       { firestore: dependencies.firestore, auth: trustedMutationDependencies.auth, sender: sender() },

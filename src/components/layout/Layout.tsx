@@ -401,7 +401,7 @@ export default function Layout() {
         infoMessage={loginNotice}
         verificationRequired={verificationRequired}
         onLogin={(userData) => {
-          if (!userData.mustChangePassword) void recordAuthEvent({ type: 'login' });
+          void recordAuthEvent({ type: 'login' });
           setLoginNotice('');
           setVerificationRequired(false);
           setUser({
