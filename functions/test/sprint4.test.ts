@@ -11,7 +11,7 @@ import { syncUserAuthorization } from '../src/authorizationSync.js';
 import { acceptInvite, claimDevice, createInvite, hashClaimCode, setMemberRole, type OrgActor, type OrgDependencies } from '../src/orgAccess.js';
 import { logMaintenance } from '../src/maintenance.js';
 import { commandLogId, markUnansweredCommands, recordAck, recordCommand } from '../src/commandLog.js';
-import { notifyAlert, notifyCleaningRecommendation, tokenIdFor, type NotificationSender, type PushMessage } from '../src/notifications.js';
+import { notificationId, notifyAlert, notifyCleaningRecommendation, tokenIdFor, type NotificationSender, type PushMessage } from '../src/notifications.js';
 import { clearRuleConfigCache, loadRuleConfig, RULE_CONFIG_CACHE_MS } from '../src/ruleEngine.js';
 import { approveRuleConfig, saveRuleConfig } from '../src/ruleAdmin.js';
 import { refreshCleaningSchedule } from '../src/scheduledChecks.js';
@@ -149,10 +149,15 @@ test('NOTIFY-01 an abnormal reading opens an alert and the fake sender targets e
   assert.deepEqual(sender.sent.map((message) => message.uid).sort(), [CARE_X.uid, CO_OWNER.uid, OWNER_A.uid].sort(),
     'owners + the caretaker of tank 1; not CARE_Y (tank 2), not org B, not the platform admin');
   const message = sender.sent[0];
+  const stored0 = (await alert.ref.get()).data()!;
   assert.equal(message.title, 'CRITICAL: Tank 1');
   assert.match(message.body, /^Temperature: Water temperature far above range\. Act now:/);
   assert.equal(message.link, `/?tank=${tank1}`);
-  assert.deepEqual(message.data, { kind: 'alert', aquariumId: tank1, alertId: alert.id, severity: 'critical', parameter: 'temperatureC' });
+  // Task 1C adds notificationId (the inbox doc) and page to the push data.
+  assert.deepEqual(message.data, {
+    kind: 'alert', aquariumId: tank1, alertId: alert.id, severity: 'critical', parameter: 'temperatureC',
+    page: 'alerts', notificationId: notificationId(`alert:${alert.id}:${stored0.notifyRequestedAt}`, message.uid),
+  });
 
   const stored = (await alert.ref.get()).data()!;
   assert.equal(stored.notifiedAt, clockMs);

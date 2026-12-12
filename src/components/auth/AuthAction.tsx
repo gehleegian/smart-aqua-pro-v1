@@ -6,9 +6,11 @@ import { auth, functions } from '../../firebase';
 import { getAuthErrorCode } from '../../utils/authErrors';
 import { httpsCallable } from 'firebase/functions';
 import { newPasswordError, PASSWORD_RULES_HINT } from '../../utils/passwordRules';
+import { recordAuthEvent } from '../../services/notificationsService';
 
-// Note (Task 1C): "email verified" and "password reset completed" happen here,
-// in the browser, so they are not yet written to the server audit log.
+// Task 1C: "email verified" and "password reset completed" are logged through
+// recordAuthEvent with { t, oobCode }; the server checks the email_deliveries
+// record (the user may be signed out here).
 
 export const LOGIN_URL = '/?view=login';
 
@@ -102,6 +104,7 @@ export default function AuthAction() {
         if (actionMode === 'verifyEmail') {
           await applyActionCode(auth, oobCode);
           await markLinkUsed(t, oobCode);
+          await recordAuthEvent({ type: 'email_verified', t, oobCode });
           setState({ kind: 'success', title: 'Email verified', message: 'Your email address is verified. You can now sign in to SmartAqua Pro.' });
         } else {
           setState({ kind: 'reset-form', email: await verifyPasswordResetCode(auth, oobCode) });
@@ -172,6 +175,7 @@ function ResetPasswordForm({ email, oobCode, deliveryId, onDone }: { email: stri
       }
       await confirmPasswordReset(auth, oobCode, password);
       await markLinkUsed(deliveryId, oobCode);
+      await recordAuthEvent({ type: 'password_reset_completed', t: deliveryId, oobCode });
       onDone({ kind: 'success', title: 'Password updated', message: 'Your password has been changed. Sign in with your new password.' });
     } catch (err) {
       const code = getAuthErrorCode(err);

@@ -58,7 +58,7 @@ const INVALID_TOKEN_CODES = new Set([
 
 export type NotifyDependencies = {
   firestore: Firestore;
-  sender: NotificationSender;
+  sender: NotificationSender | null;
   now?: () => number;
 };
 
@@ -117,33 +117,104 @@ export function alertMessage(input: {
   };
 }
 
-async function deliver(
-  dependencies: NotifyDependencies,
-  aquariumId: string,
-  aquarium: Record<string, unknown>,
-  what: NotificationKind,
-  content: { title: string; body: string; link: string; data: Record<string, string> }
-) {
+// ---------------------------------------------------------------------------
+// Task 1C: per-user inbox (notifications/{id}) + push, through one helper.
+// ---------------------------------------------------------------------------
+export type InboxType = 'alert' | 'reminder' | 'activity' | 'team' | 'device' | 'security' | 'report';
+export type InboxSeverity = 'info' | 'warning' | 'critical';
+
+export type NotifyPayload = {
+  orgId: string | null;
+  type: InboxType;
+  title: string;
+  body: string;
+  severity: InboxSeverity;
+  link: { page: string; aquariumId?: string };
+  sourceAlertId?: string;
+  sourceAuditId?: string;
+  /** Idempotency: one doc per (dedupeKey, recipient); a retried call writes and sends nothing new. */
+  dedupeKey: string;
+  /** Preference check; omitted = always delivered (security, team, activity, report). */
+  prefs?: { aquariumId: string; kind: NotificationKind };
+  /** Extra FCM data (strings). */
+  data?: Record<string, string>;
+};
+
+export type NotifyResult = {
+  recipients: string[];
+  targeted: string[];
+  skippedByPrefs: string[];
+  created: string[];
+  delivered: number;
+  failures: Array<{ uid: string; tokenId: string; error: string }>;
+};
+
+export function notificationId(dedupeKey: string, uid: string) {
+  return createHash('sha256').update(`${dedupeKey}|${uid}`).digest('hex').slice(0, 40);
+}
+
+export function pushLink(link: NotifyPayload['link']) {
+  return link.aquariumId ? tankLink(link.aquariumId) : `/?page=${encodeURIComponent(link.page)}`;
+}
+
+/**
+ * Writes one notifications doc per recipient (after their preferences) and
+ * pushes it to their FCM tokens through the sender. The sender is optional
+ * (no push, inbox only), so callables without FCM wiring still fill the inbox.
+ */
+export async function notify(
+  dependencies: { firestore: Firestore; sender?: NotificationSender | null; now?: () => number },
+  uids: string[],
+  payload: NotifyPayload
+): Promise<NotifyResult> {
   const { firestore, sender } = dependencies;
-  const recipients = await aquariumRecipients(firestore, aquarium);
+  const now = dependencies.now?.() ?? Date.now();
+  const recipients = [...new Set(uids.filter((uid) => typeof uid === 'string' && uid))];
   const messages: PushMessage[] = [];
   const skipped: string[] = [];
-  for (const recipient of recipients) {
+  const created: string[] = [];
+  for (const uid of recipients) {
     const [prefsSnap, tokens] = await Promise.all([
-      firestore.doc(`users/${recipient.uid}/notificationPrefs/default`).get(),
-      firestore.collection(`users/${recipient.uid}/fcmTokens`).get(),
+      payload.prefs ? firestore.doc(`users/${uid}/notificationPrefs/default`).get() : Promise.resolve(null),
+      firestore.collection(`users/${uid}/fcmTokens`).get(),
     ]);
-    if (!wantsNotification(readPrefs(prefsSnap.data()), aquariumId, what)) {
-      skipped.push(recipient.uid);
+    if (payload.prefs && !wantsNotification(readPrefs(prefsSnap?.data()), payload.prefs.aquariumId, payload.prefs.kind)) {
+      skipped.push(uid);
       continue;
     }
+    const id = notificationId(payload.dedupeKey, uid);
+    try {
+      await firestore.doc(`notifications/${id}`).create({
+        recipientUid: uid,
+        orgId: payload.orgId,
+        type: payload.type,
+        title: payload.title.slice(0, 200),
+        body: payload.body.slice(0, 500),
+        severity: payload.severity,
+        link: { page: payload.link.page, ...(payload.link.aquariumId ? { aquariumId: payload.link.aquariumId } : {}) },
+        sourceAlertId: payload.sourceAlertId ?? null,
+        sourceAuditId: payload.sourceAuditId ?? null,
+        read: false,
+        readAt: null,
+        createdAt: now,
+      });
+    } catch (error) {
+      if ((error as { code?: number }).code === 6) continue; // already delivered (retry)
+      throw error;
+    }
+    created.push(uid);
     for (const doc of tokens.docs) {
       const token = doc.get('token');
-      if (typeof token === 'string' && token) messages.push({ uid: recipient.uid, tokenId: doc.id, token, ...content });
+      if (typeof token === 'string' && token) {
+        messages.push({
+          uid, tokenId: doc.id, token, title: payload.title, body: payload.body, link: pushLink(payload.link),
+          data: { kind: payload.type, notificationId: id, page: payload.link.page, ...(payload.link.aquariumId ? { aquariumId: payload.link.aquariumId } : {}), ...payload.data },
+        });
+      }
     }
   }
-  const outcomes = messages.length ? await sender.send(messages) : [];
-  const failures: Array<{ uid: string; tokenId: string; error: string }> = [];
+  const outcomes = messages.length && sender ? await sender.send(messages) : [];
+  const failures: NotifyResult['failures'] = [];
   let delivered = 0;
   await Promise.all(outcomes.map(async (outcome, index) => {
     const message = messages[index];
@@ -156,12 +227,27 @@ async function deliver(
     if (outcome.invalidToken) await firestore.doc(`users/${message.uid}/fcmTokens/${message.tokenId}`).delete();
   }));
   return {
-    recipients: recipients.map((recipient) => recipient.uid),
+    recipients,
     targeted: [...new Set(messages.map((message) => message.uid))],
     skippedByPrefs: skipped,
+    created,
     delivered,
     failures,
   };
+}
+
+/** notify() that never throws: a failed notification must not fail the action that caused it. */
+export async function safeNotify(
+  dependencies: { firestore: Firestore; sender?: NotificationSender | null; now?: () => number },
+  uids: string[],
+  payload: NotifyPayload
+) {
+  try {
+    return await notify(dependencies, uids, payload);
+  } catch (error) {
+    console.error('notify failed', { type: payload.type, error: error instanceof Error ? error.message : String(error) });
+    return null;
+  }
 }
 
 /**
@@ -203,7 +289,19 @@ export async function notifyAlert(dependencies: NotifyDependencies, alertId: str
     action: typeof recommendation?.action === 'string' ? recommendation.action : null,
     alertId,
   });
-  const result = await deliver(dependencies, aquariumId, aquarium, { kind: 'alert', severity, parameter }, content);
+  const recipients = await aquariumRecipients(firestore, aquarium);
+  const result = await notify(dependencies, recipients.map((recipient) => recipient.uid), {
+    orgId: typeof aquarium.orgId === 'string' ? aquarium.orgId : null,
+    type: DEVICE_PARAMETERS.has(parameter) ? 'device' : 'alert',
+    title: content.title,
+    body: content.body,
+    severity,
+    link: { page: 'alerts', aquariumId },
+    sourceAlertId: alertId,
+    dedupeKey: `alert:${alertId}:${claim.requestedAt}`,
+    prefs: { aquariumId, kind: { kind: 'alert', severity, parameter } },
+    data: content.data,
+  });
   await ref.update({
     notifiedAt: now,
     notifiedCount: FieldValue.increment(1),
@@ -234,11 +332,17 @@ export async function notifyCleaningRecommendation(dependencies: NotifyDependenc
   const aquariumId = String(rec.aquariumId);
   const aquarium = (await firestore.doc(`aquariums/${aquariumId}`).get()).data();
   if (!aquarium) return { sent: false as const, reason: 'unknown_aquarium' };
-  const result = await deliver(dependencies, aquariumId, aquarium, { kind: 'cleaning' }, {
+  const recipients = await aquariumRecipients(firestore, aquarium);
+  const result = await notify(dependencies, recipients.map((recipient) => recipient.uid), {
+    orgId: typeof aquarium.orgId === 'string' ? aquarium.orgId : null,
+    type: 'reminder',
     title: `Cleaning due: ${String(aquarium.name ?? 'Your aquarium')}`,
     body: firstSentence(String(rec.action ?? rec.title ?? 'Time to clean the tank.')),
-    link: tankLink(aquariumId),
-    data: { kind: 'cleaning', aquariumId, recommendationId },
+    severity: 'info',
+    link: { page: 'maintenance', aquariumId },
+    dedupeKey: `recommendation:${recommendationId}`,
+    prefs: { aquariumId, kind: { kind: 'cleaning' } },
+    data: { kind: 'cleaning', recommendationId },
   });
   await ref.update({ notifiedAt: now, notifiedCount: FieldValue.increment(1) });
   return { sent: true as const, ...result };
@@ -255,7 +359,7 @@ export function createFcmSender(messaging: Messaging): NotificationSender {
           notification: { title: message.title, body: message.body },
           data: { ...message.data, link: message.link },
           webpush: {
-            notification: { icon: '/icons/icon-192.png', badge: '/icons/badge-72.png', tag: message.data.alertId ?? message.data.recommendationId },
+            notification: { icon: '/icons/icon-192.png', badge: '/icons/badge-72.png', tag: message.data.alertId ?? message.data.recommendationId ?? message.data.notificationId },
           },
         })));
         for (const item of response.responses) {

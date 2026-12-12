@@ -18,6 +18,7 @@ import { refreshOrgContext } from '../../services/orgService';
 import { clearOrgContext, readPendingInvite } from '../../services/orgContext';
 import { captureTankFromUrl } from '../../services/tankFocus';
 import { refreshPushToken } from '../../services/pushService';
+import { recordAuthEvent } from '../../services/notificationsService';
 import { currentUserFactors, mfaEnabled } from '../../services/mfaService';
 import { mfaRequirement } from '../../utils/mfa';
 import MfaSettings from '../settings/MfaSettings';
@@ -54,6 +55,7 @@ const AcceptInvite = lazy(() => import('../../views/AcceptInvite'));
 const RulesEditor = lazy(() => import('../../views/RulesEditor'));
 const Reports = lazy(() => import('../../views/Reports'));
 const AuditLog = lazy(() => import('../../views/AuditLog'));
+const Notifications = lazy(() => import('../../views/Notifications'));
 const AdminAuditLog = lazy(() => import('../../views/AuditLog').then((module) => ({ default: module.AdminAuditLog })));
 
 const pages: Record<string, React.ComponentType<{ onNavigate: (page: string) => void }>> = {
@@ -79,6 +81,7 @@ const pages: Record<string, React.ComponentType<{ onNavigate: (page: string) => 
   'admin-audit': AdminAuditLog,
   rules: RulesEditor,
   reports: Reports,
+  notifications: Notifications,
 };
 
 type AppPage = 'landing' | 'login' | 'signup' | 'app';
@@ -94,6 +97,16 @@ function consumeLoginEntryParam(): boolean {
 }
 type ThemeMode = 'dark' | 'light';
 
+// Reads and strips ?page= (a notification push link). Unknown or forbidden pages fall back to the dashboard later.
+function capturePageFromUrl(): string {
+  const url = new URL(window.location.href);
+  const page = url.searchParams.get('page') ?? '';
+  if (!page) return '';
+  url.searchParams.delete('page');
+  window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+  return /^[a-z-]{1,40}$/.test(page) ? page : '';
+}
+
 const THEME_STORAGE_KEY = 'smartAquaTheme';
 
 const getInitialTheme = (): ThemeMode => {
@@ -108,10 +121,11 @@ const getInitialTheme = (): ThemeMode => {
 // Sprint 3: pages follow the access role (docs/access-model.md). The rules
 // enforce the same boundaries; this only decides what is shown.
 const rolePermissions: Record<NavRole, string[]> = {
-  Admin: ['dashboard', 'organizations', 'device-inventory', 'users', 'rules', 'admin-audit', 'settings', 'support'],
-  owner: ['dashboard', 'monitoring', 'assessment', 'recommendations', 'maintenance', 'automation', 'alerts', 'datalogs', 'reports', 'aquariums', 'add-device', 'setup', 'team', 'audit', 'settings', 'support', 'invite'],
-  caretaker: ['dashboard', 'monitoring', 'assessment', 'recommendations', 'maintenance', 'alerts', 'datalogs', 'reports', 'add-device', 'setup', 'settings', 'support', 'invite'],
-  none: ['dashboard', 'add-device', 'setup', 'settings', 'support', 'invite'],
+  Admin: ['dashboard', 'organizations', 'device-inventory', 'users', 'rules', 'admin-audit', 'notifications', 'settings', 'support'],
+  owner: ['dashboard', 'monitoring', 'assessment', 'recommendations', 'maintenance', 'automation', 'alerts', 'datalogs', 'reports', 'aquariums', 'add-device', 'setup', 'team', 'audit', 'notifications', 'settings', 'support', 'invite'],
+  // 'audit' renders the Activity Logs access-denied screen for caretakers (Task 1C); it is not in their sidebar.
+  caretaker: ['dashboard', 'monitoring', 'assessment', 'recommendations', 'maintenance', 'alerts', 'datalogs', 'reports', 'add-device', 'setup', 'audit', 'notifications', 'settings', 'support', 'invite'],
+  none: ['dashboard', 'add-device', 'setup', 'notifications', 'settings', 'support', 'invite'],
 };
 // Pages that need an active (not suspended) organization's data.
 const orgDataPages = new Set(['monitoring', 'assessment', 'recommendations', 'maintenance', 'automation', 'alerts', 'datalogs', 'reports', 'aquariums', 'team', 'setup', 'audit']);
@@ -127,10 +141,15 @@ export default function Layout() {
       return 'dashboard';
     }
 
-    // A notification click opens /?tank=<id>: show that tank's dashboard.
-    if (captureTankFromUrl()) {
+    // A push click opens /?page=<page>[&tank=<id>] or /?tank=<id> (that tank's dashboard).
+    const linkedPage = capturePageFromUrl();
+    if (captureTankFromUrl() && !linkedPage) {
       localStorage.setItem('currentPage', 'dashboard');
       return 'dashboard';
+    }
+    if (linkedPage) {
+      localStorage.setItem('currentPage', linkedPage);
+      return linkedPage;
     }
     return localStorage.getItem('currentPage') || 'dashboard';
   });
@@ -263,6 +282,8 @@ export default function Layout() {
 
   const handleLogout = async () => {
     try {
+      // Task 1C: logged while the session can still call the function.
+      await recordAuthEvent({ type: 'logout' });
       await signOut(auth);
       clearOrgContext();
       setOrgReadyFor(null);
@@ -348,6 +369,7 @@ export default function Layout() {
         infoMessage={loginNotice}
         verificationRequired={verificationRequired}
         onLogin={(userData) => {
+          void recordAuthEvent({ type: 'login' });
           setLoginNotice('');
           setVerificationRequired(false);
           setUser({

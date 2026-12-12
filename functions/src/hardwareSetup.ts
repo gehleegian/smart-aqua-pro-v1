@@ -1,6 +1,7 @@
 import type { Firestore } from 'firebase-admin/firestore';
 import { requireAquariumMember, requireVerifiedActor, type Actor } from './aquariumAccess.js';
 import { MutationError } from './trustedMutations.js';
+import { writeAudit } from './audit.js';
 import { confirmedHardware, parseHardwareInventory, type HardwareSetupState } from './shared/hardwareInventory.js';
 
 /** Registry remains server-written. Owners confirm only their own bound device. */
@@ -52,7 +53,8 @@ export async function deviceHardwareSetup(
     const now = dependencies.now?.() ?? Date.now();
     tx.update(registryRef, { sensorInventory: inventory.sensors, equipmentInventory: inventory.equipment,
       hardwareConfirmedAt: now, hardwareConfirmedBy: actor.uid });
-    tx.create(firestore.collection('audit_logs').doc(), { actor: actor.uid, action: 'device.hardware.confirm',
+    writeAudit(tx, firestore, { actorUid: actor.uid, actorName: (profile.get('name') as string | undefined) ?? actor.email,
+      actorRole: 'owner', module: 'device', description: `Confirmed installed hardware for device ${deviceId}`, action: 'device.hardware.confirm',
       target: `device_registry/${deviceId}`, orgId: access.orgId, at: now,
       details: { aquariumId: input.aquariumId, inventory } });
     return { deviceId, inventory, confirmed: true, source: 'registry' };

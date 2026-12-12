@@ -7,6 +7,7 @@ import type { Auth } from 'firebase-admin/auth';
 import type { DocumentSnapshot, Firestore } from 'firebase-admin/firestore';
 import { APP_BASE_URL, renderEmail, type RenderedEmail } from './layout.js';
 import { isEmailAddress } from './sendEmail.js';
+import { addAudit } from '../audit.js';
 
 export type AuthEmailDependencies = {
   auth: Auth;
@@ -193,8 +194,19 @@ export async function takeRateLimit(firestore: Firestore, kind: string, subject:
   });
 }
 
-function writeAudit(firestore: Firestore, action: string, uid: string, at: number) {
-  return firestore.collection('audit_logs').add({ actor: uid, action, target: uid, orgId: null, details: { channel: 'email' }, at });
+function writeAudit(firestore: Firestore, action: string, uid: string, at: number, email: string) {
+  return addAudit(firestore, {
+    actorUid: uid,
+    actorName: email,
+    actorRole: 'user',
+    module: 'auth',
+    description: action === 'auth.password_reset.requested' ? 'Requested a password reset email' : 'Was sent a verification email',
+    action,
+    target: uid,
+    orgId: null,
+    details: { channel: 'email' },
+    at,
+  });
 }
 
 export type VerificationActor = { uid: string; email: string | null; emailVerified: boolean };
@@ -216,7 +228,7 @@ export async function sendVerificationEmailCore(deps: AuthEmailDependencies, act
   } catch {
     throw new AuthEmailError('unavailable', 'The verification email could not be sent. Try again later.');
   }
-  await writeAudit(deps.firestore, 'auth.verification_email.sent', actor.uid, now);
+  await writeAudit(deps.firestore, 'auth.verification_email.sent', actor.uid, now, email);
   return { status: 'sent' as const };
 }
 
@@ -246,7 +258,7 @@ export async function requestPasswordResetCore(
     const actionUrl = await recordActionLink(deps, await deps.auth.generatePasswordResetLink(user.email), 'resetPassword', { uid: user.uid, email: user.email }, now);
     const message = passwordResetEmail(actionUrl);
     await deps.send(user.email, message.subject, message.html, message.text);
-    await writeAudit(deps.firestore, 'auth.password_reset.requested', user.uid, now);
+    await writeAudit(deps.firestore, 'auth.password_reset.requested', user.uid, now, user.email);
   } catch (error) {
     onInternalError(error);
   }

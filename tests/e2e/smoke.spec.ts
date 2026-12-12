@@ -167,8 +167,8 @@ test('Sprint 4 screens: schedules, team co-owners, audit log, notifications, adm
   await expect(owner.getByRole('button', { name: 'Make owner' }).first()).toBeVisible();
   await expect(owner.getByRole('button', { name: 'Make caretaker' })).toBeDisabled();
   await shot(owner, 'team');
-  await nav(owner, 'Audit Log');
-  await expect(owner.locator('li').filter({ hasText: 'claimed a device' }).first()).toBeVisible();
+  await nav(owner, 'Activity Logs');
+  await expect(owner.locator('li').filter({ hasText: /claimed (a )?device/i }).first()).toBeVisible();
   await shot(owner, 'audit-log-owner');
   await nav(owner, 'Settings');
   await expect(owner.getByRole('button', { name: 'Turn on alerts' })).toBeDisabled();
@@ -191,8 +191,8 @@ test('Sprint 4 screens: schedules, team co-owners, audit log, notifications, adm
   await expect(admin.getByText('Approved. The engine uses it within 5 minutes.')).toBeVisible();
   await expect(admin.getByText(/Approved by Platform Admin/)).toBeVisible();
   await shot(admin, 'rules-editor');
-  await nav(admin, 'Audit Log');
-  await expect(admin.locator('li').filter({ hasText: 'approved a rule' }).first()).toBeVisible();
+  await nav(admin, 'Activity Logs');
+  await expect(admin.locator('li').filter({ hasText: /approved (a )?rule/i }).first()).toBeVisible();
   await shot(admin, 'audit-log-admin');
   await admin.close();
 });

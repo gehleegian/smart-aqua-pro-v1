@@ -610,6 +610,8 @@ export async function updateAquarium(
   batch.update(aquariumRef, {
     ...sanitizedData,
     updatedAt,
+    // Task 1C: the settings-change audit trigger names the editor.
+    ...(auth.currentUser ? { updatedBy: auth.currentUser.uid } : {}),
     directorySchemaVersion: AQUARIUM_DIRECTORY_SCHEMA_VERSION,
   });
   batch.set(
