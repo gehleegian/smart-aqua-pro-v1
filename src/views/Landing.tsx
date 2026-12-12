@@ -129,7 +129,7 @@ export default function Landing({ onGetStarted }: { onGetStarted: () => void }) 
                 {[
                   { value: '2', label: 'Demo Aquariums' },
                   { value: '5', label: 'Sensors' },
-                  { value: '27', label: 'Draft Rules' },
+                  { value: '3', label: 'Equipment Controls' },
                   { value: '3', label: 'User Roles' },
                 ].map((stat) => (
                   <div key={stat.label} className="bg-slate-950/70 px-4 py-3">
