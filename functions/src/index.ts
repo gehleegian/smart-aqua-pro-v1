@@ -12,6 +12,7 @@ import { onValueWritten } from 'firebase-functions/v2/database';
 import { defineBoolean, defineSecret, defineString } from 'firebase-functions/params';
 import { setGlobalOptions } from 'firebase-functions/v2';
 import { FUNCTIONS_REGION, RTDB_TRIGGER_REGION } from './region.js';
+import { runDemoSimulator } from './demoSimulator.js';
 import { ADMIN_MFA_MESSAGE, adminMfaSatisfied } from './mfaPolicy.js';
 import {
   reconcileAuthorization,
@@ -1059,5 +1060,16 @@ export const monthlyMonitoringReports = onSchedule(
   async () => {
     const result = await generateScheduledReports(reportDependencies(), 'monthly');
     logger.info('Monthly monitoring reports.', result);
+  }
+);
+
+// Demo accounts only (demoSimulator.ts). Two passes 30 s apart keep the demo
+// tanks inside the 60 s online window.
+export const demoTelemetrySimulator = onSchedule(
+  { schedule: 'every 1 minutes', retryCount: 0, maxInstances: 1, timeoutSeconds: 55 },
+  async () => {
+    await runDemoSimulator(dependencies);
+    await new Promise((resolve) => setTimeout(resolve, 30_000));
+    await runDemoSimulator(dependencies);
   }
 );
