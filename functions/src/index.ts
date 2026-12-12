@@ -4,7 +4,7 @@ import { getDatabase } from 'firebase-admin/database';
 import { getFirestore } from 'firebase-admin/firestore';
 import { getMessaging } from 'firebase-admin/messaging';
 import { getStorage } from 'firebase-admin/storage';
-import { onDocumentCreated, onDocumentWritten } from 'firebase-functions/v2/firestore';
+import { onDocumentCreated, onDocumentUpdated, onDocumentWritten } from 'firebase-functions/v2/firestore';
 import { logger } from 'firebase-functions';
 import { HttpsError, onCall, type CallableRequest } from 'firebase-functions/v2/https';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
@@ -57,6 +57,10 @@ import {
 import { generateReportForMember, generateScheduledReports, type ReportDependencies } from './reports/generate.js';
 import { sendEmail as sendEmailCore, type SendEmailOptions } from './email/sendEmail.js';
 import { renderEmail } from './email/layout.js';
+import { AuthEventError, recordAuthEventCore } from './authEvents.js';
+import { recordAquariumSettingsChange } from './aquariumChanges.js';
+import { addAudit, orgOwnerUids } from './audit.js';
+import { safeNotify } from './notifications.js';
 import {
   AuthEmailError,
   checkActionLinkCore,
@@ -137,6 +141,33 @@ function callableFailure(error: unknown): never {
   throw new HttpsError('internal', 'The trusted operation could not be completed.');
 }
 
+// Task 1C: a prepared aquarium deletion unbinds its device: log it and tell the org's owners.
+async function recordDeviceRemoved(actorUid: string, aquariumId: string, aquarium: Record<string, unknown>, operationId: string) {
+  try {
+    const firestore = dependencies.firestore;
+    const orgId = typeof aquarium.orgId === 'string' ? aquarium.orgId : null;
+    const profile = await firestore.doc(`users/${actorUid}`).get();
+    const actorName = (profile.get('name') as string | undefined) ?? null;
+    const name = String(aquarium.name ?? aquariumId);
+    const device = typeof aquarium.deviceId === 'string' ? aquarium.deviceId : 'its device';
+    const ref = firestore.doc(`audit_logs/devrm_${operationId}`.slice(0, 1400));
+    const existing = await ref.get();
+    if (existing.exists) return;
+    await addAudit(firestore, {
+      actorUid, actorName, actorRole: profile.get('role') === 'Admin' ? 'platform_admin' : 'owner',
+      action: 'device.remove', module: 'device', description: `Removed ${name} and unbound ${device}`,
+      target: `aquariums/${aquariumId}`, orgId, details: { aquariumId, deviceId: aquarium.deviceId ?? null, operationId }, at: Date.now(),
+    }, ref);
+    const owners = orgId ? await orgOwnerUids(firestore, orgId) : typeof aquarium.ownerId === 'string' ? [aquarium.ownerId] : [];
+    await safeNotify({ firestore, sender: sender() }, owners, {
+      orgId, type: 'device', title: 'Device removed', body: `${actorName ?? 'An owner'} removed ${name} (${device}).`,
+      severity: 'info', link: { page: 'aquariums' }, sourceAuditId: ref.id, dedupeKey: `audit:${ref.id}`,
+    });
+  } catch (error) {
+    logger.error('Device removal audit failed.', { aquariumId, error: error instanceof Error ? error.message : String(error) });
+  }
+}
+
 const callableOptions = {
   timeoutSeconds: 60,
   maxInstances: 10,
@@ -173,11 +204,14 @@ export const prepareAquariumDeletion = onCall<CallableData>(
   async (request) => {
     const actor = requireCallableActor(request);
     try {
+      const aquariumId = requireCallableString(request.data, 'aquariumId');
+      // Read before the deletion clears the owner fields (Task 1C device removed).
+      const before = (await dependencies.firestore.doc(`aquariums/${aquariumId}`).get()).data();
       const result = await prepareAquariumDeletionCore(
         trustedMutationDependencies,
         actor,
         {
-          aquariumId: requireCallableString(request.data, 'aquariumId'),
+          aquariumId,
           idempotencyKey: requireCallableString(request.data, 'idempotencyKey'),
         }
       );
@@ -185,6 +219,7 @@ export const prepareAquariumDeletion = onCall<CallableData>(
         actorUid: actor.uid,
         ...result,
       });
+      if (before && result.status === 'prepared') await recordDeviceRemoved(actor.uid, aquariumId, before, result.operationId);
       return result;
     } catch (error) {
       return callableFailure(error);
@@ -368,7 +403,7 @@ function requireOrgActor(request: CallableRequest<CallableData>): OrgActor {
 }
 
 function orgDependencies(): OrgDependencies {
-  return { ...trustedMutationDependencies, claimCodePepper: claimCodePepper.value() };
+  return { ...trustedMutationDependencies, claimCodePepper: claimCodePepper.value(), sender: sender() };
 }
 
 function orgCallable<T>(
@@ -771,7 +806,7 @@ export const logDeviceCommand = onValueWritten(
   { ref: '/devices/{aquariumId}/commands/latest', region: RTDB_TRIGGER_REGION },
   async (event) => {
     if (!event.data.after.exists()) return;
-    const result = await recordCommand({ firestore: dependencies.firestore }, event.params.aquariumId, event.data.after.val());
+    const result = await recordCommand({ firestore: dependencies.firestore, sender: sender() }, event.params.aquariumId, event.data.after.val());
     if (!result.recorded && result.reason !== 'duplicate') logger.warn('Command not logged.', { aquariumId: event.params.aquariumId, reason: result.reason });
   }
 );
@@ -782,7 +817,7 @@ export const logDeviceCommandAck = onValueWritten(
     if (!event.data.after.exists()) return;
     const command = await dependencies.database.ref(`/devices/${event.params.aquariumId}/commands/latest`).get();
     const result = await recordAck(
-      { firestore: dependencies.firestore },
+      { firestore: dependencies.firestore, sender: sender() },
       event.params.aquariumId,
       event.data.after.val(),
       command.val()
@@ -797,7 +832,7 @@ export const logDeviceCommandAck = onValueWritten(
 export const checkCommandAcks = onSchedule(
   { schedule: 'every 1 minutes', retryCount: 0, maxInstances: 1, timeoutSeconds: 50 },
   async () => {
-    const result = await markUnansweredCommands({ firestore: dependencies.firestore });
+    const result = await markUnansweredCommands({ firestore: dependencies.firestore, sender: sender() });
     if (result.marked > 0) logger.info('Commands without acknowledgement.', result);
   }
 );
@@ -836,6 +871,39 @@ export const notifyCleaningReminder = onDocumentCreated(
   }
 );
 
+// Task 1C: threshold / automation edits (direct owner writes) -> audit + notify.
+export const logAquariumSettingsChange = onDocumentUpdated(
+  { document: 'aquariums/{aquariumId}', retry: false },
+  async (event) => {
+    const result = await recordAquariumSettingsChange(
+      { firestore: dependencies.firestore, sender: sender() },
+      event.params.aquariumId,
+      event.data?.before.data(),
+      event.data?.after.data(),
+      event.id
+    );
+    if (result.logged) logger.info('Aquarium settings change logged.', { aquariumId: event.params.aquariumId });
+  }
+);
+
+// Task 1C contract (web + mobile):
+//   signed in:  { type: 'login' | 'logout' | 'password_changed' }
+//   link holder (auth optional): { type: 'email_verified' | 'password_reset_completed', t, oobCode }
+//   -> { recorded: true, auditIds: string[] } | { recorded: false, reason }
+export const recordAuthEvent = onCall<CallableData>(callableOptions, async (request) => {
+  try {
+    return await recordAuthEventCore(
+      { firestore: dependencies.firestore, auth: trustedMutationDependencies.auth, sender: sender() },
+      request.auth ? { uid: request.auth.uid, principalType: request.auth.token.principalType } : null,
+      request.data ?? {}
+    );
+  } catch (error) {
+    if (error instanceof AuthEventError) throw new HttpsError(error.code, error.message);
+    logger.error('recordAuthEvent failed.', { error: error instanceof Error ? error.message : String(error) });
+    throw new HttpsError('internal', 'The event could not be recorded.');
+  }
+});
+
 // FR13 admin side: rules & species editor (platform admin only, audited).
 export const saveRuleConfig = onCall<CallableData>(callableOptions, async (request) => {
   const actor = requireOrgActor(request);
@@ -861,7 +929,7 @@ export const approveRuleConfig = onCall<CallableData>(callableOptions, async (re
 // Sprint 5: monitoring reports with PDF and CSV export (FR21)
 // ---------------------------------------------------------------------------
 function reportDependencies(): ReportDependencies {
-  return { firestore: dependencies.firestore, bucket: getStorage().bucket() };
+  return { firestore: dependencies.firestore, bucket: getStorage().bucket(), sender: sender() };
 }
 
 // On demand: owners and assigned caretakers of the tank (requireAquariumMember).

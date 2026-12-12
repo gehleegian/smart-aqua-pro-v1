@@ -22,6 +22,7 @@ import {
   SlidersHorizontal,
   FileBarChart,
   Wrench,
+  Inbox,
 } from 'lucide-react';
 
 /** Sprint 3: navigation follows the access role, not only the platform role. */
@@ -54,6 +55,7 @@ const menuGroups: { label: string; items: MenuItem[] }[] = [
       { id: 'assessment', label: 'Assessment', icon: ClipboardCheck, roles: ['owner', 'caretaker'] },
       { id: 'recommendations', label: 'Recommendations', icon: ClipboardList, roles: ['owner', 'caretaker'] },
       { id: 'alerts', label: 'Alerts', icon: Bell, roles: ['owner', 'caretaker'] },
+      { id: 'notifications', label: 'Notifications', icon: Inbox, roles: ['Admin', 'owner', 'caretaker', 'none'] },
     ],
   },
   {
@@ -63,7 +65,7 @@ const menuGroups: { label: string; items: MenuItem[] }[] = [
       { id: 'maintenance', label: 'Maintenance', icon: Wrench, roles: ['owner', 'caretaker'] },
       { id: 'add-device', label: 'Add Device', icon: PlusCircle, roles: ['owner', 'caretaker', 'none'] },
       { id: 'team', label: 'Team', icon: UserPlus, roles: ['owner'] },
-      { id: 'audit', label: 'Audit Log', icon: ScrollText, roles: ['owner'] },
+      { id: 'audit', label: 'Activity Logs', icon: ScrollText, roles: ['owner'] },
       { id: 'automation', label: 'Automation', icon: Cpu, roles: ['owner'] },
       { id: 'datalogs', label: 'Data Logs', icon: BarChart3, roles: ['owner', 'caretaker'] },
       { id: 'reports', label: 'Reports', icon: FileBarChart, roles: ['owner', 'caretaker'] },
@@ -71,7 +73,7 @@ const menuGroups: { label: string; items: MenuItem[] }[] = [
       { id: 'device-inventory', label: 'Device Inventory', icon: Cpu, roles: ['Admin'] },
       { id: 'users', label: 'User Directory', icon: Users, roles: ['Admin'] },
       { id: 'rules', label: 'Rules Editor', icon: SlidersHorizontal, roles: ['Admin'] },
-      { id: 'admin-audit', label: 'Audit Log', icon: ScrollText, roles: ['Admin'] },
+      { id: 'admin-audit', label: 'Activity Logs', icon: ScrollText, roles: ['Admin'] },
     ],
   },
   {

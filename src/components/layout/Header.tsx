@@ -1,9 +1,10 @@
-import { Bell, LogOut, Menu, X, AlertCircle, AlertTriangle, Sun, Moon } from 'lucide-react';
+import { Bell, LogOut, Menu, X, Sun, Moon } from 'lucide-react';
 import { useState } from 'react';
 import OrgSwitcher from '../org/OrgSwitcher';
 import RoleBadge from '../org/RoleBadge';
 import { getInitials } from '../../utils/monitoringHelpers';
-import { useHeaderAlerts } from '../../hooks/useHeaderAlerts';
+import { openNotification, useNotifications } from '../../hooks/useNotifications';
+import NotificationItem from '../notifications/NotificationItem';
 
 interface HeaderProps {
   currentPage: string;
@@ -33,8 +34,9 @@ const pageNames: Record<string, string> = {
   team: 'Team',
   organizations: 'Organizations',
   'device-inventory': 'Device Inventory',
-  audit: 'Audit Log',
-  'admin-audit': 'Audit Log',
+  audit: 'Activity Logs',
+  'admin-audit': 'Activity Logs',
+  notifications: 'Notifications',
   rules: 'Rules & Species Editor',
   invite: 'Accept Invite',
 };
@@ -50,10 +52,9 @@ export default function Header({
 }: HeaderProps) {
   const [showNotifications, setShowNotifications] = useState(false);
   const isAdmin = user.role === 'Admin';
-  const headerAlerts = useHeaderAlerts(!isAdmin);
-  const unreadCount = headerAlerts.unread.length;
-
-  const markAllRead = () => headerAlerts.unread.forEach((alert) => void headerAlerts.markRead(alert.id));
+  const inbox = useNotifications(20);
+  const unreadCount = inbox.unread;
+  const hasCritical = inbox.items?.some((item) => !item.read && item.severity === 'critical') ?? false;
 
   return (
     <>
@@ -79,20 +80,20 @@ export default function Header({
             {theme === 'dark' ? <Sun className="h-[18px] w-[18px]" aria-hidden="true" /> : <Moon className="h-[18px] w-[18px]" aria-hidden="true" />}
           </button>
 
-          {!isAdmin && <button
+          <button
             type="button"
             onClick={() => setShowNotifications(!showNotifications)}
-            aria-label={`Notifications, ${unreadCount} unread${headerAlerts.unreadSeverity === 'critical' ? ', including critical' : ''}`}
+            aria-label={`Notifications, ${unreadCount > 99 ? '99+' : unreadCount} unread${hasCritical ? ', including critical' : ''}`}
             aria-expanded={showNotifications}
             className="relative inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-800 hover:text-white"
           >
             <Bell className="h-[18px] w-[18px]" aria-hidden="true" />
             {unreadCount > 0 && (
-              <span className={`absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-bold ${headerAlerts.unreadSeverity === 'critical' ? 'bg-red-500 text-white' : 'bg-amber-400 text-black'}`}>
-                {unreadCount}
+              <span className={`absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] font-bold ${hasCritical ? 'bg-red-500 text-white' : 'bg-amber-400 text-black'}`}>
+                {unreadCount > 99 ? '99+' : unreadCount}
               </span>
             )}
-          </button>}
+          </button>
 
           <div className="ml-1 flex items-center gap-3 border-l border-slate-700 pl-3 sm:ml-2 sm:pl-4" title={user.name}>
             <div className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full bg-teal-600">
@@ -116,19 +117,17 @@ export default function Header({
         </div>
       </header>
 
-      {/* Notification Dropdown - OUTSIDE the header */}
-      {!isAdmin && showNotifications && (
+      {/* Notification dropdown (Task 1C inbox), outside the header */}
+      {showNotifications && (
         <>
           <div style={{ position: 'fixed', inset: 0, zIndex: 998 }} onClick={() => setShowNotifications(false)} />
-          <div className="fixed left-4 right-4 top-16 z-[999] sm:left-auto sm:right-20 sm:w-80">
+          <div className="fixed left-4 right-4 top-16 z-[999] sm:left-auto sm:right-20 sm:w-96">
             <div className="overflow-hidden rounded-2xl border border-slate-700 bg-slate-900 shadow-xl">
               <div className="flex items-center justify-between border-b border-slate-600/30 px-4 py-3">
+                <h3 className="text-sm font-semibold text-white">Notifications</h3>
                 <div className="flex items-center gap-2">
-                  <h3 className="text-sm font-semibold text-white">Notifications</h3>
-                </div>
-                <div className="flex items-center gap-2">
-                  {unreadCount > 0 && (
-                    <button onClick={markAllRead} className="text-xs text-teal-200 hover:text-teal-100">Mark all read</button>
+                  {inbox.unread > 0 && (
+                    <button type="button" onClick={() => void inbox.markAllRead()} className="text-xs text-teal-200 hover:text-teal-100">Mark all read</button>
                   )}
                   <button type="button" onClick={() => setShowNotifications(false)} aria-label="Close notifications" className="rounded text-slate-300 hover:text-white focus-visible:outline-2 focus-visible:outline-teal-300">
                     <X className="w-4 h-4" aria-hidden="true" />
@@ -136,36 +135,24 @@ export default function Header({
                 </div>
               </div>
 
-              <div className="overflow-y-auto" style={{ maxHeight: '288px' }}>
-                {headerAlerts.alerts.length === 0 && (
-                  <p className="px-4 py-6 text-center text-sm text-slate-400">No active alerts.</p>
-                )}
-                {headerAlerts.alerts.map((alert) => {
-                  const TypeIcon = alert.type === 'critical' ? AlertCircle : AlertTriangle;
-                  const iconColor = alert.type === 'critical' ? 'text-rose-300' : 'text-amber-300';
-                  const bgColor = alert.type === 'critical' ? 'bg-rose-500/10' : 'bg-amber-500/10';
-                  const unread = alert.acknowledgedAt === null;
-                  return (
-                    <button
-                      type="button"
-                      key={alert.id}
-                      onClick={() => { if (unread) void headerAlerts.markRead(alert.id); }}
-                      className={`flex w-full items-start gap-3 border-b border-slate-600/25 px-4 py-3 text-left transition-all hover:bg-slate-800/60 ${unread ? bgColor : ''}`}
-                    >
-                      <TypeIcon className={`mt-0.5 h-4 w-4 flex-shrink-0 ${iconColor}`} aria-hidden="true" />
-                      <div className="min-w-0 flex-1">
-                        <p className={`text-sm ${unread ? 'font-medium text-white' : 'text-slate-400'}`}>{alert.tankName}: {alert.title ?? alert.message}</p>
-                        <p className="mt-0.5 text-xs text-slate-400">{new Date(alert.lastDetectedAt).toLocaleString()}</p>
-                      </div>
-                      {unread && <div className="mt-2 h-2 w-2 flex-shrink-0 rounded-full bg-teal-300" />}
-                    </button>
-                  );
-                })}
-              </div>
+              <ul className="overflow-y-auto" style={{ maxHeight: '360px' }}>
+                {inbox.error ? <li className="px-4 py-6 text-center text-sm text-rose-300">{inbox.error}</li> : null}
+                {inbox.items === null && !inbox.error ? <li className="px-4 py-6 text-center text-sm text-slate-400">Loading…</li> : null}
+                {inbox.items?.length === 0 && <li className="px-4 py-6 text-center text-sm text-slate-400">No notifications yet.</li>}
+                {inbox.items?.map((item) => (
+                  <NotificationItem
+                    key={item.id}
+                    item={item}
+                    compact
+                    onOpen={() => { setShowNotifications(false); openNotification(item, onNavigate); }}
+                    onToggleRead={() => void inbox.setRead(item.id, !item.read)}
+                  />
+                ))}
+              </ul>
 
               <div className="border-t border-slate-600/30 px-4 py-3">
-                <button onClick={() => { setShowNotifications(false); onNavigate?.('alerts'); }} className="w-full text-center text-xs font-medium text-teal-200 hover:text-teal-100">
-                  View all alerts
+                <button type="button" onClick={() => { setShowNotifications(false); onNavigate?.('notifications'); }} className="w-full text-center text-xs font-medium text-teal-200 hover:text-teal-100">
+                  View all notifications
                 </button>
               </div>
             </div>

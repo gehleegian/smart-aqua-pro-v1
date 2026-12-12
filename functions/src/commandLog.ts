@@ -1,4 +1,6 @@
-import type { Firestore } from 'firebase-admin/firestore';
+import type { Firestore, Transaction } from 'firebase-admin/firestore';
+import { writeAudit, type AuditInput } from './audit.js';
+import { safeNotify, type NotificationSender } from './notifications.js';
 
 /**
  * FR17/FR19 command log (Sprint 4). RTDB holds only the latest command and
@@ -29,6 +31,60 @@ export function commandLogId(aquariumId: string, commandId: string) {
   return `${aquariumId}_${commandId}`;
 }
 
+export type CommandDependencies = { firestore: Firestore; now?: () => number; sender?: NotificationSender | null };
+
+const COMMAND_LABELS: Record<string, string> = {
+  feed_now: 'Feed now',
+  set_filter_state: 'Filter',
+  set_light_state: 'Light',
+  sync_control: 'Schedule sync',
+};
+
+export function commandLabel(type: unknown, state: unknown) {
+  const base = COMMAND_LABELS[String(type)] ?? String(type);
+  return typeof state === 'string' && state ? `${base} ${state}` : base;
+}
+
+// Task 1C: one audit entry per command stage, with a deterministic id so a
+// retried trigger never logs the same stage twice.
+function commandAuditRef(firestore: Firestore, logId: string, stage: string) {
+  return firestore.doc(`audit_logs/cmd_${logId}_${stage}`.slice(0, 1400));
+}
+
+function commandAudit(
+  writer: Transaction,
+  firestore: Firestore,
+  logId: string,
+  stage: 'sent' | 'acked' | 'failed' | 'no_response',
+  input: Omit<AuditInput, 'module' | 'action' | 'status'>
+) {
+  return writeAudit(writer, firestore, {
+    ...input,
+    module: 'command',
+    action: `command.${stage}`,
+    status: stage === 'failed' || stage === 'no_response' ? 'failed' : 'success',
+  }, commandAuditRef(firestore, logId, stage)).id;
+}
+
+async function notifyCommandProblem(
+  dependencies: CommandDependencies,
+  input: { uid: string | null; orgId: string | null; aquariumId: string; logId: string; stage: 'failed' | 'no_response'; label: string; error?: string | null; auditId: string }
+) {
+  if (!input.uid) return;
+  await safeNotify(dependencies, [input.uid], {
+    orgId: input.orgId,
+    type: 'device',
+    title: input.stage === 'failed' ? 'Command failed' : 'Command not acknowledged',
+    body: input.stage === 'failed'
+      ? `${input.label} failed on the device${input.error ? `: ${input.error}` : '.'}`
+      : `${input.label} got no reply from the device within 30 seconds. Check that the device is online.`,
+    severity: 'warning',
+    link: { page: 'automation', aquariumId: input.aquariumId },
+    sourceAuditId: input.auditId,
+    dedupeKey: `command:${input.logId}:${input.stage}`,
+  });
+}
+
 async function displayName(firestore: Firestore, uid: string) {
   const profile = await firestore.doc(`users/${uid}`).get();
   return (profile.get('name') as string | undefined) ?? (profile.get('full_name') as string | undefined) ?? null;
@@ -39,7 +95,7 @@ async function aquariumOrg(firestore: Firestore, aquariumId: string) {
   return aquarium.exists ? ((aquarium.get('orgId') as string | undefined) ?? null) : undefined;
 }
 
-export async function recordCommand(dependencies: { firestore: Firestore; now?: () => number }, aquariumId: string, raw: unknown) {
+export async function recordCommand(dependencies: CommandDependencies, aquariumId: string, raw: unknown) {
   const { firestore } = dependencies;
   if (!isRecord(raw) || typeof raw.commandId !== 'string' || !ID_PATTERN.test(raw.commandId) || !COMMAND_TYPES.has(String(raw.type))) {
     return { recorded: false, reason: 'malformed' as const };
@@ -49,15 +105,18 @@ export async function recordCommand(dependencies: { firestore: Firestore; now?: 
   const uid = typeof raw.requestedBy === 'string' ? raw.requestedBy : null;
   const ref = firestore.doc(`command_logs/${commandLogId(aquariumId, raw.commandId)}`);
   const now = dependencies.now?.() ?? Date.now();
+  const name = uid ? await displayName(firestore, uid) : null;
+  const state = STATES.has(String(raw.state)) ? raw.state : null;
   try {
-    await ref.create({
+    const batch = firestore.batch();
+    batch.create(ref, {
       aquariumId,
       orgId,
       commandId: raw.commandId,
       type: raw.type,
-      state: STATES.has(String(raw.state)) ? raw.state : null,
+      state,
       durationMs: typeof raw.durationMs === 'number' ? raw.durationMs : null,
-      requestedBy: { uid, displayName: uid ? await displayName(firestore, uid) : null },
+      requestedBy: { uid, displayName: name },
       requestedAt: typeof raw.requestedAt === 'number' ? raw.requestedAt : now,
       source: 'app',
       status: 'pending' satisfies CommandStatus,
@@ -66,6 +125,12 @@ export async function recordCommand(dependencies: { firestore: Firestore; now?: 
       createdAt: now,
       updatedAt: now,
     });
+    commandAudit(batch as unknown as Transaction, firestore, ref.id, 'sent', {
+      actorUid: uid, actorName: name, actorRole: uid ? 'user' : 'system',
+      description: `Sent command: ${commandLabel(raw.type, state)}`,
+      target: `command_logs/${ref.id}`, orgId, details: { aquariumId, commandId: raw.commandId, type: raw.type, state }, at: now,
+    });
+    await batch.commit();
     return { recorded: true, id: ref.id };
   } catch (error) {
     // Same command written twice (retry): the first entry stands.
@@ -75,7 +140,7 @@ export async function recordCommand(dependencies: { firestore: Firestore; now?: 
 }
 
 export async function recordAck(
-  dependencies: { firestore: Firestore; now?: () => number },
+  dependencies: CommandDependencies,
   aquariumId: string,
   raw: unknown,
   matchingCommand?: unknown
@@ -103,7 +168,15 @@ export async function recordAck(
     ? await displayName(firestore, appCommand.requestedBy as string)
     : null;
 
-  return firestore.runTransaction(async (transaction) => {
+  const stage = raw.status === 'failed' ? 'failed' as const : 'acked' as const;
+  const ackAudit = (transaction: Transaction, type: unknown, state: unknown, uid: string | null, name: string | null) =>
+    commandAudit(transaction, firestore, ref.id, stage, {
+      actorUid: uid, actorName: name, actorRole: uid ? 'user' : 'device',
+      description: `${stage === 'failed' ? 'Device reported failure' : 'Device acknowledged'}: ${commandLabel(type, state)}${error ? ` (${error})` : ''}`,
+      target: `command_logs/${ref.id}`, orgId, details: { aquariumId, commandId: raw.commandId, type: type ?? null, state: state ?? null, error }, at: now,
+    });
+
+  const result = await firestore.runTransaction(async (transaction) => {
     const existing = await transaction.get(ref);
     if (existing.exists) {
       const status = existing.get('status') as CommandStatus;
@@ -115,7 +188,9 @@ export async function recordAck(
         ...(status === 'no_response' ? { lateAck: true } : {}),
         updatedAt: now,
       });
-      return { updated: true, id: ref.id };
+      const requester = existing.get('requestedBy') as { uid?: string | null; displayName?: string | null } | undefined;
+      const auditId = ackAudit(transaction, existing.get('type'), existing.get('state'), requester?.uid ?? null, requester?.displayName ?? null);
+      return { updated: true, id: ref.id, requesterUid: requester?.uid ?? null, auditId, label: commandLabel(existing.get('type'), existing.get('state')) };
     }
     if (appCommand) {
       transaction.create(ref, {
@@ -134,7 +209,8 @@ export async function recordAck(
         createdAt: now,
         updatedAt: now,
       });
-      return { updated: true, id: ref.id };
+      const auditId = ackAudit(transaction, appCommand.type, appCommand.state, appCommand.requestedBy as string, appRequesterName);
+      return { updated: true, id: ref.id, requesterUid: appCommand.requestedBy as string, auditId, label: commandLabel(appCommand.type, appCommand.state) };
     }
     if (raw.source !== 'schedule' || !COMMAND_TYPES.has(String(raw.type))) {
       return { updated: false, reason: 'unknown_command' as const };
@@ -156,12 +232,20 @@ export async function recordAck(
       createdAt: now,
       updatedAt: now,
     });
-    return { updated: true, id: ref.id };
+    const auditId = ackAudit(transaction, raw.type, raw.state, null, 'Schedule');
+    return { updated: true, id: ref.id, requesterUid: null, auditId, label: commandLabel(raw.type, raw.state) };
   });
+
+  if (result.updated && 'auditId' in result && result.auditId && stage === 'failed') {
+    await notifyCommandProblem(dependencies, {
+      uid: result.requesterUid ?? null, orgId, aquariumId, logId: ref.id, stage: 'failed', label: result.label ?? 'Command', error, auditId: result.auditId,
+    });
+  }
+  return result.updated ? { updated: true as const, id: result.id } : result;
 }
 
 /** Scheduled: pending commands older than COMMAND_NO_RESPONSE_MS become no_response. */
-export async function markUnansweredCommands(dependencies: { firestore: Firestore; now?: () => number }) {
+export async function markUnansweredCommands(dependencies: CommandDependencies) {
   const { firestore } = dependencies;
   const now = dependencies.now?.() ?? Date.now();
   const stale = await firestore.collection('command_logs')
@@ -173,11 +257,22 @@ export async function markUnansweredCommands(dependencies: { firestore: Firestor
   for (const doc of stale.docs) {
     const changed = await firestore.runTransaction(async (transaction) => {
       const fresh = await transaction.get(doc.ref);
-      if (fresh.get('status') !== 'pending') return false;
+      if (fresh.get('status') !== 'pending') return null;
       transaction.update(doc.ref, { status: 'no_response', updatedAt: now });
-      return true;
+      const requester = fresh.get('requestedBy') as { uid?: string | null; displayName?: string | null } | undefined;
+      const label = commandLabel(fresh.get('type'), fresh.get('state'));
+      const auditId = commandAudit(transaction, firestore, doc.id, 'no_response', {
+        actorUid: null, actorName: 'System', actorRole: 'system',
+        description: `No acknowledgement from the device within 30 s: ${label}`,
+        target: `command_logs/${doc.id}`, orgId: (fresh.get('orgId') as string | null) ?? null,
+        details: { aquariumId: fresh.get('aquariumId') ?? null, commandId: fresh.get('commandId') ?? null, requestedBy: requester?.uid ?? null }, at: now,
+      });
+      return { uid: requester?.uid ?? null, orgId: (fresh.get('orgId') as string | null) ?? null, aquariumId: String(fresh.get('aquariumId')), label, auditId };
     });
-    if (changed) marked += 1;
+    if (changed) {
+      marked += 1;
+      await notifyCommandProblem(dependencies, { ...changed, logId: doc.id, stage: 'no_response' });
+    }
   }
   return { checked: stale.size, marked };
 }

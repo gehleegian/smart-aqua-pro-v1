@@ -1,76 +1,165 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ScrollText } from 'lucide-react';
+import { Lock, ScrollText, Search } from 'lucide-react';
+import type { QueryDocumentSnapshot } from 'firebase/firestore';
 import Badge from '../components/ui/Badge';
+import Pagination from '../components/ui/Pagination';
 import StatusMessage from '../components/ui/StatusMessage';
 import { Card, CardContent, CardHeader } from '../components/ui/Card';
 import { useOrg } from '../hooks/useOrg';
-import { auditActionLabel, listAllAudit, listOrgAudit, type AuditEntry } from '../services/auditService';
+import { useClientPagination } from '../hooks/useClientPagination';
+import {
+  auditActionLabel, dedupeFanout, fetchAuditPage, fetchSecurityEvents, filterAudit, ROLE_LABELS,
+  type AuditEntry, type AuditFilters,
+} from '../services/auditService';
 import { listOrganizationsForAdmin, listOrgAquariums, listTeam } from '../services/orgService';
 import { getAllUsers } from '../services/userService';
 
+const selectClass = 'rounded-lg border border-slate-600/50 bg-slate-900/45 px-3 py-1.5 text-sm text-slate-100';
+const MODULE_LABELS: Record<string, string> = {
+  auth: 'Authentication', team: 'Team', device: 'Device', command: 'Device commands', aquarium: 'Aquarium settings',
+  maintenance: 'Maintenance', rules: 'Rules', organization: 'Organization', security: 'Security', other: 'Other',
+};
+
+function dayStart(value: string) {
+  return value ? new Date(`${value}T00:00:00`).getTime() : null;
+}
+function dayEnd(value: string) {
+  return value ? new Date(`${value}T23:59:59.999`).getTime() : null;
+}
+
 /**
- * FR22 (Sprint 4). Owners: their organization's audit log. Platform admin:
- * every organization plus the security audit events. Filter by action and by
- * person. Read-only; entries are written only by Cloud Functions.
+ * FR22 / Task 1C Activity Logs. Platform admin: every organization plus the
+ * security events. Owner: their organization. Caretaker: access denied.
+ * Read-only (firestore.rules deny every client write). Date range is applied
+ * in the query; search and the other filters over the loaded entries.
  */
 export default function AuditLog({ platformAdmin = false }: { platformAdmin?: boolean; onNavigate?: (page: string) => void }) {
   const { active, isOwner } = useOrg();
   const orgId = active?.orgId ?? '';
+  const allowed = platformAdmin || isOwner;
   const [entries, setEntries] = useState<AuditEntry[] | null>(null);
+  const [cursor, setCursor] = useState<QueryDocumentSnapshot | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [names, setNames] = useState<Record<string, string>>({});
   const [orgNames, setOrgNames] = useState<Record<string, string>>({});
   const [error, setError] = useState('');
-  const [action, setAction] = useState('all');
-  const [actor, setActor] = useState('all');
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const [filters, setFilters] = useState<AuditFilters>({ text: '', role: 'all', module: 'all', action: 'all', status: 'all' });
+  const range = useMemo(() => ({ from: dayStart(from), to: dayEnd(to) }), [from, to]);
 
   useEffect(() => {
+    if (!allowed) return;
     let cancelled = false;
     const load = async () => {
+      setEntries(null);
+      setError('');
       try {
         if (platformAdmin) {
-          const [all, users, orgs] = await Promise.all([listAllAudit(), getAllUsers(), listOrganizationsForAdmin()]);
+          const [page, security, users, orgs] = await Promise.all([
+            fetchAuditPage(null, range, null), fetchSecurityEvents(range), getAllUsers(), listOrganizationsForAdmin(),
+          ]);
           if (cancelled) return;
-          setEntries(all);
+          setEntries(dedupeFanout([...page.entries, ...security]).sort((a, b) => b.at - a.at));
+          setCursor(page.cursor);
+          setHasMore(page.hasMore);
           setNames(Object.fromEntries(users.map((user) => [user.id ?? '', user.name || user.email])));
           setOrgNames(Object.fromEntries(orgs.map((org) => [org.id, org.name])));
         } else if (orgId) {
-          const [own, team] = await Promise.all([listOrgAudit(orgId), listOrgAquariums(orgId).then((tanks) => listTeam(orgId, tanks))]);
+          const [page, team] = await Promise.all([fetchAuditPage(orgId, range, null), listOrgAquariums(orgId).then((tanks) => listTeam(orgId, tanks))]);
           if (cancelled) return;
-          setEntries(own);
+          setEntries(page.entries);
+          setCursor(page.cursor);
+          setHasMore(page.hasMore);
           setNames(Object.fromEntries(team.map((member) => [member.uid, member.displayName])));
         }
       } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : 'The audit log could not be loaded.');
+        if (!cancelled) setError(err instanceof Error ? err.message : 'The activity log could not be loaded.');
       }
     };
     void load();
     return () => { cancelled = true; };
-  }, [orgId, platformAdmin]);
+  }, [orgId, platformAdmin, allowed, range]);
 
-  const actions = useMemo(() => [...new Set((entries ?? []).map((entry) => entry.action))].sort(), [entries]);
-  const actors = useMemo(() => [...new Set((entries ?? []).map((entry) => entry.actor))].filter(Boolean), [entries]);
-  const shown = (entries ?? []).filter((entry) => (action === 'all' || entry.action === action) && (actor === 'all' || entry.actor === actor));
-  const who = (uid: string) => names[uid] ?? (uid ? `${uid.slice(0, 8)}…` : 'System');
+  const loadOlder = async () => {
+    if (!cursor) return;
+    setLoadingMore(true);
+    try {
+      const page = await fetchAuditPage(platformAdmin ? null : orgId, range, cursor);
+      setEntries((previous) => {
+        const merged = [...(previous ?? []), ...page.entries];
+        return (platformAdmin ? dedupeFanout(merged) : merged).sort((a, b) => b.at - a.at);
+      });
+      setCursor(page.cursor);
+      setHasMore(page.hasMore);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Older entries could not be loaded.');
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
-  if (!platformAdmin && !isOwner) return <StatusMessage variant="warning">Only an organization owner can read the audit log.</StatusMessage>;
+  const who = (entry: AuditEntry) => entry.actorName ?? names[entry.actor] ?? (entry.actor ? `${entry.actor.slice(0, 8)}…` : 'System');
+  const loaded = useMemo(() => entries ?? [], [entries]);
+  const options = useMemo(() => ({
+    actions: [...new Set(loaded.map((entry) => entry.action))].sort(),
+    modules: [...new Set(loaded.map((entry) => entry.module))].sort(),
+    roles: [...new Set(loaded.map((entry) => entry.actorRole).filter(Boolean))].sort(),
+  }), [loaded]);
+  const shown = filterAudit(loaded, filters, who);
+  const pagination = useClientPagination(shown, `audit:${JSON.stringify(filters)}:${from}:${to}`, 20);
+  const set = (key: keyof AuditFilters) => (event: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
+    setFilters((previous) => ({ ...previous, [key]: event.target.value }));
+
+  if (!allowed) {
+    return (
+      <Card>
+        <CardContent className="flex flex-col items-center gap-3 py-12 text-center">
+          <Lock className="h-10 w-10 text-rose-300" aria-hidden="true" />
+          <h3 className="text-lg font-semibold text-white">Access denied</h3>
+          <p className="max-w-md text-sm text-slate-400">Activity logs are available to organization owners and platform administrators only.</p>
+        </CardContent>
+      </Card>
+    );
+  }
 
   return (
     <Card>
-      <CardHeader className="flex flex-wrap items-center justify-between gap-3">
+      <CardHeader className="space-y-3">
         <h3 className="flex items-center gap-2 text-lg font-semibold text-white">
-          <ScrollText className="h-5 w-5 text-teal-300" aria-hidden="true" /> {platformAdmin ? 'Audit log (all organizations)' : 'Audit log'}
+          <ScrollText className="h-5 w-5 text-teal-300" aria-hidden="true" /> {platformAdmin ? 'Activity logs (all organizations)' : 'Activity logs'}
         </h3>
-        <div className="flex flex-wrap gap-2">
-          <select aria-label="Filter by action" value={action} onChange={(event) => setAction(event.target.value)}
-            className="rounded-lg border border-slate-600/50 bg-slate-900/45 px-3 py-1.5 text-sm text-slate-100">
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="relative">
+            <span className="sr-only">Search actor, action or description</span>
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-500" aria-hidden="true" />
+            <input type="search" value={filters.text} onChange={set('text')} placeholder="Search actor, action, description"
+              className={`${selectClass} w-64 pl-8`} />
+          </label>
+          <select aria-label="Filter by role" value={filters.role} onChange={set('role')} className={selectClass}>
+            <option value="all" className="bg-slate-900">All roles</option>
+            {options.roles.map((role) => <option key={role} value={role} className="bg-slate-900">{ROLE_LABELS[role] ?? role}</option>)}
+          </select>
+          <select aria-label="Filter by module" value={filters.module} onChange={set('module')} className={selectClass}>
+            <option value="all" className="bg-slate-900">All modules</option>
+            {options.modules.map((module) => <option key={module} value={module} className="bg-slate-900">{MODULE_LABELS[module] ?? module}</option>)}
+          </select>
+          <select aria-label="Filter by action" value={filters.action} onChange={set('action')} className={selectClass}>
             <option value="all" className="bg-slate-900">All actions</option>
-            {actions.map((item) => <option key={item} value={item} className="bg-slate-900">{auditActionLabel(item)}</option>)}
+            {options.actions.map((action) => <option key={action} value={action} className="bg-slate-900">{auditActionLabel(action)}</option>)}
           </select>
-          <select aria-label="Filter by person" value={actor} onChange={(event) => setActor(event.target.value)}
-            className="rounded-lg border border-slate-600/50 bg-slate-900/45 px-3 py-1.5 text-sm text-slate-100">
-            <option value="all" className="bg-slate-900">Everyone</option>
-            {actors.map((uid) => <option key={uid} value={uid} className="bg-slate-900">{who(uid)}</option>)}
+          <select aria-label="Filter by status" value={filters.status} onChange={set('status')} className={selectClass}>
+            <option value="all" className="bg-slate-900">Any status</option>
+            <option value="success" className="bg-slate-900">Success</option>
+            <option value="failed" className="bg-slate-900">Failed</option>
           </select>
+          <label className="flex items-center gap-1 text-xs text-slate-400">From
+            <input type="date" value={from} max={to || undefined} onChange={(event) => setFrom(event.target.value)} className={selectClass} />
+          </label>
+          <label className="flex items-center gap-1 text-xs text-slate-400">To
+            <input type="date" value={to} min={from || undefined} onChange={(event) => setTo(event.target.value)} className={selectClass} />
+          </label>
         </div>
       </CardHeader>
       <CardContent className="p-0">
@@ -78,20 +167,36 @@ export default function AuditLog({ platformAdmin = false }: { platformAdmin?: bo
         {entries === null && !error ? <p className="px-6 py-4 text-sm text-slate-400">Loading…</p> : null}
         {entries !== null && shown.length === 0 ? <p className="px-6 py-4 text-sm text-slate-400">No entries match.</p> : null}
         <ul className="divide-y divide-slate-700/40">
-          {shown.map((entry) => (
+          {pagination.items.map((entry) => (
             <li key={`${entry.source}-${entry.id}`} className="flex flex-wrap items-start justify-between gap-2 px-6 py-3">
               <div className="min-w-0">
                 <p className="flex flex-wrap items-center gap-2 text-sm text-white">
-                  <span className="font-medium">{who(entry.actor)}</span> {auditActionLabel(entry.action).toLowerCase()}
+                  <span className="font-medium">{who(entry)}</span>
+                  {entry.actorRole ? <Badge>{ROLE_LABELS[entry.actorRole] ?? entry.actorRole}</Badge> : null}
+                  <span className="text-slate-300">{entry.description}</span>
+                  {entry.status === 'failed' ? <Badge variant="danger">Failed</Badge> : null}
                   {entry.source === 'security' ? <Badge variant="warning">Security</Badge> : null}
                   {platformAdmin && entry.orgId ? <Badge>{orgNames[entry.orgId] ?? entry.orgId}</Badge> : null}
                 </p>
-                <p className="truncate text-xs text-slate-400">{entry.target}</p>
+                <p className="truncate text-xs text-slate-400">
+                  {MODULE_LABELS[entry.module] ?? entry.module} · {auditActionLabel(entry.action)} · {entry.target}
+                </p>
               </div>
               <time className="text-xs text-slate-400" dateTime={new Date(entry.at).toISOString()}>{new Date(entry.at).toLocaleString()}</time>
             </li>
           ))}
         </ul>
+        <div className="px-4 pb-4">
+          <Pagination label="Activity logs" itemLabel="entries" total={shown.length} page={pagination.page}
+            pageCount={pagination.pageCount} pageSize={pagination.pageSize} start={pagination.start} end={pagination.end}
+            onPageChange={pagination.onPageChange} onPageSizeChange={pagination.onPageSizeChange} />
+          {hasMore ? (
+            <button type="button" onClick={() => void loadOlder()} disabled={loadingMore}
+              className="mt-3 w-full rounded-lg border border-slate-600/50 py-2 text-sm text-teal-200 hover:bg-slate-800 disabled:opacity-50">
+              {loadingMore ? 'Loading…' : 'Load older entries'}
+            </button>
+          ) : null}
+        </div>
       </CardContent>
     </Card>
   );
