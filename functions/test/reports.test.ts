@@ -2,7 +2,7 @@
 // logs -> weekly report -> Firestore monitoring_reports + PDF and CSV in Storage.
 // Run: npm run test:reports
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { writeFileSync } from 'node:fs';
 import test, { after, before } from 'node:test';
 import { deleteApp, initializeApp, type App } from 'firebase-admin/app';
 import { getAuth, type Auth } from 'firebase-admin/auth';
@@ -19,6 +19,7 @@ import { ingestTelemetry } from '../src/telemetryIngest.js';
 import { MutationError } from '../src/trustedMutations.js';
 import { generateReportForMember, generateScheduledReports, type ReportDependencies } from '../src/reports/generate.js';
 import { manilaMidnight } from '../src/reports/summary.js';
+import { readSeed, seedRules } from './testSeed.js';
 
 const PROJECT_ID = 'demo-smartaqua-reports';
 const BUCKET = `${PROJECT_ID}.appspot.com`;
@@ -77,11 +78,7 @@ before(async () => {
     await firestore.doc(`users/${user.uid}`).set({ name: user.uid, full_name: user.uid, email: user.email, role: user.platformAdmin ? 'Admin' : 'User' });
     await syncUserAuthorization({ firestore, database }, user.uid, { cascadeAquariums: false });
   }
-  const seed = JSON.parse(readFileSync(new URL('../../../scripts/seed/goldfish-draft.json', import.meta.url), 'utf8'));
-  const batch = firestore.batch();
-  for (const [id, data] of Object.entries(seed.species)) batch.set(firestore.doc(`species/${id}`), data as Record<string, unknown>);
-  for (const [id, data] of Object.entries(seed.rules)) batch.set(firestore.doc(`rules/${id}`), data as Record<string, unknown>);
-  await batch.commit();
+  await seedRules(firestore);
   for (const [id, code] of [['SAQ-AAAA-1111', 'ABCD2345'], ['SAQ-BBBB-2222', 'EFGH6789'], ['SAQ-CCCC-3333', 'JKMN2345']]) {
     await firestore.doc(`device_registry/${id}`).set({
       claimCodeHash: hashClaimCode(PEPPER, id, code), status: 'unclaimed', deviceUid: `esp32-${id}`, orgId: null, aquariumId: null, claimedBy: null, claimedAt: null, createdAt: clockMs,
@@ -125,6 +122,9 @@ before(async () => {
   await recordCommand({ firestore, now: () => clockMs }, tank1, { commandId: 'cmd-2', type: 'set_light_state', state: 'On', requestedAt: clockMs, requestedBy: CARE_X.uid });
   clockMs += 60_000;
   await markUnansweredCommands({ firestore, now: () => clockMs });
+  // Back to the real draft seed, so reports carry the draft-thresholds note.
+  await seedRules(firestore, readSeed());
+  clearRuleConfigCache();
   clockMs = MONDAY_RUN;
 });
 

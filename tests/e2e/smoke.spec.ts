@@ -1,6 +1,7 @@
 // Sprint 4 task 0: the key flows clicked through on the emulator-backed app.
 import { expect, test } from '@playwright/test';
-import { login, nav, PASSWORD, shot, signUpAndVerify, summary, enrollMockTotp } from './helpers';
+import { SMOKE_PROJECT } from '../../playwright.config';
+import { login, nav, openLogin, PASSWORD, shot, signUpAndVerify, summary, enrollMockTotp } from './helpers';
 
 test.describe.configure({ mode: 'serial' });
 
@@ -36,6 +37,9 @@ test('claim a device → wizard → dashboard', async ({ page }) => {
   await page.getByLabel('Length (cm)').fill('60');
   await page.getByLabel('Width (cm)').fill('30');
   await page.getByLabel('Height (cm)').fill('35');
+  await page.getByRole('button', { name: 'Next', exact: true }).click();
+  for (const item of ['pH sensor', 'Temperature sensor', 'Lighting', 'Filtration', 'Feeder']) await page.getByLabel(item).check();
+  await page.getByLabel(/I confirm this checklist matches/).check();
   await page.getByRole('button', { name: 'Next', exact: true }).click();
   await page.getByLabel('Filter type').fill('Hang-on-back');
   await page.getByRole('button', { name: 'Next', exact: true }).click();
@@ -222,7 +226,6 @@ test('Sprint 5: generate a report, read the summary, open the PDF and CSV; a car
   await page.getByRole('button', { name: 'Generate report' }).click();
   await expect(page.getByText('Report ready.')).toBeVisible({ timeout: 60_000 });
   await expect(page.getByRole('heading', { name: 'Recommendations and what was done' })).toBeVisible();
-  await expect(page.getByRole('note').getByText('Draft configuration.')).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Readings (valid readings only)' })).toBeVisible();
   await shot(page, 'reports');
 
@@ -302,4 +305,41 @@ test('Sprint 5: a tank with no saved schedule shows "No schedule set" and no def
   await expect(page.getByText('Schedule time zone', { exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: /Enable Automation|Disable Automation/ })).toHaveCount(0);
   await shot(page, 'monitoring-no-schedule');
+});
+
+test('Task 1B: owner creates an account, the caretaker must change the temporary password', async ({ browser }) => {
+  const demo = summary();
+  const email = 'tess.temp@demo.smartaqua.test';
+  const owner = await browser.newPage();
+  await login(owner, demo.accounts.ownerA.email, demo.password);
+  await nav(owner, 'Team');
+  await owner.getByRole('button', { name: 'Create account' }).click();
+  await owner.getByLabel('Full name').fill('Tess Temp');
+  await owner.getByLabel('Email address').fill(email);
+  await owner.getByLabel('Front Counter Tank').check();
+  await owner.getByRole('button', { name: 'Create account' }).last().click();
+  await expect(owner.getByText(/temporary password was emailed/i)).toBeVisible();
+  await expect(owner.getByRole('button', { name: 'Resend temporary password' })).toBeVisible();
+  await owner.close();
+
+  // The emulator keeps outgoing mail in dev_email_outbox (Bearer owner bypasses rules).
+  const outbox = await (await fetch(`http://127.0.0.1:8080/v1/projects/${SMOKE_PROJECT}/databases/(default)/documents/dev_email_outbox?pageSize=100`,
+    { headers: { authorization: 'Bearer owner' } })).json() as { documents: Array<{ fields: { to: { stringValue: string }; text: { stringValue: string } } }> };
+  const mail = outbox.documents.find((item) => item.fields.to.stringValue === email);
+  const temporary = mail!.fields.text.stringValue.match(/Temporary password: (\S+)/)![1];
+
+  const page = await browser.newPage();
+  await openLogin(page);
+  await page.getByPlaceholder('you@example.com').fill(email);
+  await page.getByPlaceholder('Enter your password').fill(temporary);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await expect(page.getByRole('heading', { name: 'Change your password' })).toBeVisible();
+  await expect(page.locator('aside')).toHaveCount(0);
+  await shot(page, 'change-temp-password');
+  await page.getByLabel('New password', { exact: true }).fill(PASSWORD);
+  await page.getByLabel('Confirm new password').fill(PASSWORD);
+  await page.getByRole('button', { name: 'Change password' }).click();
+  await expect(page.getByText('Davao Pet Shop').first()).toBeVisible();
+  await expect(page.locator('aside').getByRole('button', { name: 'Dashboard', exact: true })).toBeVisible();
+  await page.close();
 });

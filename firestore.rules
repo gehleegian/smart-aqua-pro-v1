@@ -2,8 +2,14 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Task 1B: an account still on its temporary password can do nothing but
+    // read its own user doc (claim only, no extra get()).
+    function mustChangePassword() {
+      return request.auth.token.get('mustChangePassword', false) == true;
+    }
+
     function isSignedIn() {
-      return request.auth != null;
+      return request.auth != null && !mustChangePassword();
     }
 
     function hasProtectedAccess() {
@@ -661,7 +667,8 @@ service cloud.firestore {
     }
 
     match /users/{uid} {
-      allow get: if hasProtectedAccess() && (request.auth.uid == uid || isAdmin());
+      allow get: if (hasProtectedAccess() && (request.auth.uid == uid || isAdmin()))
+        || (request.auth != null && request.auth.uid == uid && mustChangePassword());
       allow list: if isAdmin();
       allow create: if isSignedIn() && validUserProfileCreate(uid);
       allow update: if hasProtectedAccess()

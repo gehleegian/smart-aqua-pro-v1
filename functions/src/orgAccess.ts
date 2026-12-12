@@ -119,11 +119,11 @@ function requireVerifiedEmail(actor: OrgActor) {
   return actor.email.toLowerCase();
 }
 
-function orgRef(firestore: Firestore, orgId: string) {
+export function orgRef(firestore: Firestore, orgId: string) {
   return firestore.doc(`organizations/${orgId}`);
 }
 
-function memberRef(firestore: Firestore, orgId: string, uid: string) {
+export function memberRef(firestore: Firestore, orgId: string, uid: string) {
   return firestore.doc(`organizations/${orgId}/members/${uid}`);
 }
 
@@ -157,7 +157,7 @@ async function notifyOrg(
   });
 }
 
-function assertOrgActive(snapshot: DocumentSnapshot) {
+export function assertOrgActive(snapshot: DocumentSnapshot) {
   if (!snapshot.exists) throw new MutationError('not-found', 'Organization not found.');
   if (snapshot.get('status') !== 'active') {
     throw new MutationError('failed-precondition', 'This organization is suspended. Contact SmartAqua support.');
@@ -191,7 +191,7 @@ async function listMemberships(firestore: Firestore, uid: string) {
     .sort((left, right) => left.joinedAt - right.joinedAt);
 }
 
-async function syncAquariums(dependencies: OrgDependencies, aquariumIds: Iterable<string>) {
+export async function syncAquariums(dependencies: OrgDependencies, aquariumIds: Iterable<string>) {
   for (const aquariumId of new Set(aquariumIds)) {
     await syncAquariumAuthorization(dependencies, aquariumId);
   }
@@ -514,6 +514,19 @@ export async function createInvite(
   return { inviteId: tokenHash, token, path: `/invite/${token}`, expiresAt };
 }
 
+/** The caretaker membership write shared by invite acceptance and createUserAccount. */
+export function writeCaretaker(
+  transaction: Transaction,
+  ref: DocumentReference,
+  aquariums: DocumentSnapshot[],
+  member: { uid: string; joinedAt: unknown; invitedBy: unknown; email: string; displayName: string } & Record<string, unknown>
+) {
+  transaction.set(ref, { ...member, role: 'caretaker' });
+  for (const aquarium of aquariums) {
+    transaction.update(aquarium.ref, { caretakerIds: FieldValue.arrayUnion(member.uid) });
+  }
+}
+
 export async function acceptInvite(
   dependencies: OrgDependencies,
   actor: OrgActor,
@@ -557,17 +570,13 @@ export async function acceptInvite(
     // Tanks removed from the org since the invite was created are skipped.
     const aquariums = (await readOrgAquariums(firestore, orgId, transaction)).filter((doc) => requested.has(doc.id));
 
-    transaction.set(member.ref, {
+    writeCaretaker(transaction, member.ref, aquariums, {
       uid: actor.uid,
-      role: 'caretaker',
       joinedAt: member.exists ? member.get('joinedAt') : now,
       invitedBy: invite.get('createdBy') ?? null,
       email,
       displayName: profile.name,
     });
-    for (const aquarium of aquariums) {
-      transaction.update(aquarium.ref, { caretakerIds: FieldValue.arrayUnion(actor.uid) });
-    }
     transaction.update(inviteRef, { usedAt: now, usedBy: actor.uid });
     const auditId = writeAuditLog(transaction, firestore, {
       actor: actor.uid,

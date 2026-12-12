@@ -16,7 +16,7 @@ import { getAllUsers } from '../services/userService';
 
 const selectClass = 'rounded-lg border border-slate-600/50 bg-slate-900/45 px-3 py-1.5 text-sm text-slate-100';
 const MODULE_LABELS: Record<string, string> = {
-  auth: 'Authentication', team: 'Team', device: 'Device', command: 'Device commands', aquarium: 'Aquarium settings',
+  auth: 'Authentication', accounts: 'Accounts', team: 'Team', device: 'Device', command: 'Device commands', aquarium: 'Aquarium settings',
   maintenance: 'Maintenance', rules: 'Rules', organization: 'Organization', security: 'Security', other: 'Other',
 };
 

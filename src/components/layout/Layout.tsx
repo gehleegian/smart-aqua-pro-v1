@@ -27,6 +27,7 @@ import {
   EmailVerificationRequiredError,
   endUnverifiedSession,
   isAuthFlowActive,
+  loginUser,
   resolveSessionProfile,
 } from '../../services/authService';
 import type { UserData, UserRole } from '../../types/user';
@@ -35,6 +36,7 @@ import { normalizeRole } from '../../utils/roleHelpers';
 // Only the first screen (Dashboard) and the signed-out screens load up front.
 // Every other page is split into its own chunk and fetched when opened, which
 // keeps the initial download small on phones.
+const ChangeTempPassword = lazy(() => import('../../views/ChangeTempPassword'));
 const Monitoring = lazy(() => import('../../views/Monitoring'));
 const Assessment = lazy(() => import('../../views/Assessment'));
 const Recommendations = lazy(() => import('../../views/Recommendations'));
@@ -171,6 +173,7 @@ export default function Layout() {
   // Memberships load before any page renders, so every query is org-scoped.
   useEffect(() => {
     const uid = user?.id;
+    if (user?.mustChangePassword) return;
     if (!user || !uid) {
       // Initial auth hydration is not logout: preserve the saved organization.
       if (!loadingAuth) clearOrgContext();
@@ -249,6 +252,7 @@ export default function Layout() {
           role: normalizedRole,
           createdAt: userProfile.createdAt,
           status: userProfile.status,
+          mustChangePassword: userProfile.mustChangePassword,
         });
 
         setAppPage('app');
@@ -336,6 +340,34 @@ export default function Layout() {
     }
   }, [user, orgReady, currentPage, allowedPages]);
 
+  // Task 1B: nothing else (no sidebar or header) until the temporary password is replaced.
+  if (!loadingAuth && user?.mustChangePassword) {
+    return (
+      <div className="smart-aqua-app" data-theme={theme}>
+        <Suspense fallback={<LoadingState label="Loading page..." />}>
+          <ChangeTempPassword
+            onSignOut={() => void handleLogout()}
+            onChanged={async (password) => {
+              try {
+                const profile = await loginUser(user.email, password);
+                void recordAuthEvent({ type: 'login' });
+                setCurrentPage('dashboard');
+                setUser({ ...profile, role: normalizeRole(profile.role) });
+                setAppPage('app');
+              } catch {
+                // Changed, but signing in again needs a step (for example a code): use the form.
+                await signOut(auth);
+                setLoginNotice('Password changed. Sign in with your new password.');
+                setUser(null);
+                setAppPage('login');
+              }
+            }}
+          />
+        </Suspense>
+      </div>
+    );
+  }
+
   if (loadingAuth || (user && appPage === 'app' && !orgReady)) {
     return (
       <div
@@ -369,7 +401,7 @@ export default function Layout() {
         infoMessage={loginNotice}
         verificationRequired={verificationRequired}
         onLogin={(userData) => {
-          void recordAuthEvent({ type: 'login' });
+          if (!userData.mustChangePassword) void recordAuthEvent({ type: 'login' });
           setLoginNotice('');
           setVerificationRequired(false);
           setUser({
