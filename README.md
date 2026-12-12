@@ -144,6 +144,6 @@ Davao del Norte State College
 
 | Member | Role |
 |---|---|
-| Wendyl Ziv S. Arellano | TBD |
-| Dennis Mark L. Jamero | TBD |
-| Gian Carlo R. Marin | TBD |
+| Wendyl Ziv S. Arellano | Backend Developer |
+| Dennis Mark L. Jamero | Lead Developer |
+| Gian Carlo R. Marin | IoT & Hardware |
