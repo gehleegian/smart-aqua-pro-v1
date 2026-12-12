@@ -127,9 +127,9 @@ export default function Landing({ onGetStarted }: { onGetStarted: () => void }) 
               </div>
               <dl className="mt-10 grid max-w-xl grid-cols-2 gap-px overflow-hidden rounded-xl border border-teal-100/10 bg-teal-100/10 sm:grid-cols-4">
                 {[
-                  { value: '4', label: 'Aquariums' },
-                  { value: '5+', label: 'Sensors' },
-                  { value: '6+', label: 'Rules' },
+                  { value: '2', label: 'Demo Aquariums' },
+                  { value: '5', label: 'Sensors' },
+                  { value: '27', label: 'Draft Rules' },
                   { value: '3', label: 'User Roles' },
                 ].map((stat) => (
                   <div key={stat.label} className="bg-slate-950/70 px-4 py-3">
