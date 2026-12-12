@@ -3,7 +3,7 @@
 import { readFile } from 'node:fs/promises';
 import test, { after, before } from 'node:test';
 import { assertFails, assertSucceeds, initializeTestEnvironment } from '@firebase/rules-unit-testing';
-import { collection, doc, getDoc, getDocs, query, setDoc, updateDoc, where } from 'firebase/firestore';
+import { collection, deleteDoc, doc, getDoc, getDocs, query, setDoc, updateDoc, where } from 'firebase/firestore';
 import { get, ref, set } from 'firebase/database';
 import { getBytes, ref as storageRef, uploadString } from 'firebase/storage';
 
@@ -32,6 +32,8 @@ before(async () => {
     await put('species/goldfish', { name: 'Goldfish' });
     await put('notifications/n1', { recipientUid: 'care-x', orgId: 'org-a', read: false, createdAt: 1 });
     await put('temp_credentials/care-x', { hash: 'x' });
+    await put('users/admin-p', { name: 'Admin', role: 'Admin' });
+    await put('dev_email_outbox/m1', { to: 'care-x@example.test', text: 'x' });
     await set(ref(ctx.database()), {
       authorization: {
         users: { 'care-x': { role: 'User', emailVerificationRequired: true } },
@@ -68,4 +70,19 @@ test('after the change the same caretaker has access again', async () => {
   await assertSucceeds(get(ref(context('care-x').database(), 'devices/tank-1/telemetry')));
   await assertSucceeds(getBytes(storageRef(context('care-x').storage(), 'reports/org-a/tank-1/r.csv')));
   await assertFails(getDoc(doc(db, 'temp_credentials/care-x')));
+});
+
+test('dev_email_outbox is closed to every client', async () => {
+  const clients = [
+    environment.unauthenticatedContext(), context('care-x', true), context('care-x'), context('owner-a'),
+    environment.authenticatedContext('admin-p', { ...claims('admin-p'), platformAdmin: true }),
+  ];
+  for (const client of clients) {
+    const db = client.firestore();
+    await assertFails(getDoc(doc(db, 'dev_email_outbox/m1')));
+    await assertFails(getDocs(collection(db, 'dev_email_outbox')));
+    await assertFails(setDoc(doc(db, 'dev_email_outbox/m2'), { to: 'a' }));
+    await assertFails(updateDoc(doc(db, 'dev_email_outbox/m1'), { to: 'a' }));
+    await assertFails(deleteDoc(doc(db, 'dev_email_outbox/m1')));
+  }
 });
