@@ -3,7 +3,8 @@
 
 /** Google Drive preview URL, e.g. https://drive.google.com/file/d/<id>/preview */
 export const LANDING_VIDEO_URL: string = '';
-export const APK_DOWNLOAD_URL: string = '';
+export const APK_DOWNLOAD_URL: string =
+  'https://github.com/gehleegian/smart-aqua-pro-v1/releases/download/apk-v1.0.0-2/SmartAquaPro-v1.0.0.apk';
 export const MANUAL_URL: string = '';
 export const APK_VERSION = 'v1.0.0 (build 2)';
 

@@ -1,6 +1,14 @@
-# Deploying the web app (prep only: nothing is deployed)
+# Deploying the web app
 
-**Status:** configuration only. No deploy has been run from this branch. The go-live order is `docs/migration-live.md` (the app is step 4 / 7e).
+**Status:** the web app is deployed on Vercel (project `smartaqua-pro`, production) at https://smartaqua-pro.vercel.app. The go-live order for a new Firebase project is `docs/migration-live.md`.
+
+## Redeploy
+
+1. Check out a clean, up-to-date `main` with the Vercel project linked (`vercel link`, which writes `.vercel/project.json`; never commit it).
+2. Run `vercel deploy --prod`.
+3. Run the checks at the bottom.
+
+The web deploy does not update Firebase. Rules, indexes and functions are deployed separately: `firebase deploy --only firestore,database,storage,functions --project <project-id>`.
 
 ## Option A (recommended): Vercel
 
