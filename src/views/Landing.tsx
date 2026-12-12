@@ -5,7 +5,6 @@ import {
   BarChart3,
   Building2,
   Cpu,
-  Droplets,
   FlaskConical,
   Home,
   Mail,
@@ -13,13 +12,14 @@ import {
   Phone,
   ShieldCheck,
   Smartphone,
-  Thermometer,
-  TriangleAlert,
   Waves,
   Zap,
 } from 'lucide-react';
+import Image from 'next/image';
 import UnderwaterBackground from '../components/ui/UnderwaterBackground';
 import { feedLandingFish, LandingAquarium } from '../components/landing/LandingAquarium';
+import LandingSections, { ApkButton } from '../components/landing/LandingSections';
+import { CONTACT, HERO_SCREENSHOT, MANUAL_URL, NAV_LINKS, PROJECT_NAME, SCHOOL, TEAM_MEMBERS } from '../config/landing';
 
 const focusRing =
   'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-teal-300';
@@ -56,35 +56,6 @@ function SectionHeading({
   );
 }
 
-function TelemetryChip({
-  icon: Icon,
-  label,
-  value,
-  className,
-  iconClassName,
-  duration,
-}: {
-  icon: React.ComponentType<{ className?: string }>;
-  label: string;
-  value: string;
-  className: string;
-  iconClassName: string;
-  duration: string;
-}) {
-  return (
-    <div
-      className={`absolute z-40 flex items-center gap-2 rounded-lg border border-teal-100/15 bg-slate-950/80 px-3 py-2 shadow-lg shadow-slate-950/30 ${className}`}
-      style={{ animation: `float ${duration} ease-in-out infinite` }}
-    >
-      <Icon className={`h-4 w-4 ${iconClassName}`} />
-      <div>
-        <p className="text-xs text-slate-300">{label}</p>
-        <p className="text-sm font-semibold text-white">{value}</p>
-      </div>
-    </div>
-  );
-}
-
 export default function Landing({ onGetStarted }: { onGetStarted: () => void }) {
   return (
     <div className="relative min-h-screen overflow-x-clip bg-black">
@@ -92,21 +63,27 @@ export default function Landing({ onGetStarted }: { onGetStarted: () => void }) 
       <LandingAquarium />
 
       <nav aria-label="Main" className="fixed inset-x-0 top-0 z-50 px-4 pt-4">
-        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between rounded-xl border border-slate-700 bg-slate-900/90 px-3 md:px-4">
+        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between rounded-xl border border-slate-700 bg-slate-900/90 px-3 md:px-4">
           <a href="#home" className={`flex items-center gap-3 rounded-lg ${focusRing}`}>
             <BrandMark />
             <span className="text-base font-bold text-white">
               SmartAqua <span className="text-teal-200">Pro</span>
             </span>
           </a>
-          <div className="flex items-center gap-6">
-            <div className="hidden items-center gap-6 md:flex">
-              <a href="#home" className={navLinkClassName}>Home</a>
-              <a href="#features" className={navLinkClassName}>Features</a>
-              <a href="#about" className={navLinkClassName}>About</a>
-              <a href="#team" className={navLinkClassName}>Team</a>
-              <a href="#contact" className={navLinkClassName}>Contact</a>
+          <div className="flex items-center gap-2 sm:gap-4">
+            <div className="hidden items-center gap-3 xl:flex">
+              {NAV_LINKS.map((link) => <a key={link.id} href={`#${link.id}`} className={navLinkClassName}>{link.label}</a>)}
             </div>
+            <details className="relative xl:hidden">
+              <summary className={`cursor-pointer list-none rounded-lg border border-slate-600 px-3 py-2 text-sm text-slate-100 ${focusRing}`}>Menu</summary>
+              <div
+                className="absolute right-0 mt-3 flex w-44 flex-col gap-3 rounded-xl border border-slate-700 bg-slate-900 p-4"
+                onClick={(event) => event.currentTarget.closest('details')?.removeAttribute('open')}
+              >
+                {NAV_LINKS.map((link) => <a key={link.id} href={`#${link.id}`} className={navLinkClassName}>{link.label}</a>)}
+              </div>
+            </details>
+            <span className="hidden sm:block"><ApkButton className="px-3 py-2 text-sm" /></span>
             <button
               type="button"
               onClick={onGetStarted}
@@ -120,7 +97,7 @@ export default function Landing({ onGetStarted }: { onGetStarted: () => void }) 
 
       <main className="relative z-10">
         <section id="home" className="scroll-mt-24 px-4 pb-20 pt-32 sm:px-6 md:min-h-screen md:pt-40">
-          <div className="mx-auto grid max-w-6xl grid-cols-1 items-center gap-14 lg:grid-cols-[minmax(0,1.35fr)_minmax(0,0.65fr)]">
+          <div className="mx-auto grid max-w-6xl grid-cols-1 items-center gap-14 lg:grid-cols-2">
             <div>
               <div className="mb-6 inline-flex items-center gap-2 rounded-full border border-teal-200/25 bg-slate-950/50 px-4 py-1.5 text-xs font-medium text-teal-100">
                 <Zap className="h-3.5 w-3.5" aria-hidden="true" />
@@ -133,6 +110,7 @@ export default function Landing({ onGetStarted }: { onGetStarted: () => void }) 
                 SmartAqua Pro is an IoT-based intelligent aquarium monitoring, automation, and management system that provides real-time monitoring, automated control, and centralized digital supervision of aquarium environments.
               </p>
               <div className="flex flex-wrap items-center gap-3">
+                <ApkButton className="px-7 py-3.5 text-base shadow-lg shadow-teal-950/50" />
                 <button
                   type="button"
                   onClick={onGetStarted}
@@ -149,9 +127,9 @@ export default function Landing({ onGetStarted }: { onGetStarted: () => void }) 
               </div>
               <dl className="mt-10 grid max-w-xl grid-cols-2 gap-px overflow-hidden rounded-xl border border-teal-100/10 bg-teal-100/10 sm:grid-cols-4">
                 {[
-                  { value: '4', label: 'Aquariums' },
-                  { value: '5+', label: 'Sensors' },
-                  { value: '6+', label: 'Rules' },
+                  { value: '2', label: 'Demo Aquariums' },
+                  { value: '5', label: 'Sensors' },
+                  { value: '3', label: 'Equipment Controls' },
                   { value: '3', label: 'User Roles' },
                 ].map((stat) => (
                   <div key={stat.label} className="bg-slate-950/70 px-4 py-3">
@@ -162,16 +140,19 @@ export default function Landing({ onGetStarted }: { onGetStarted: () => void }) 
               </dl>
             </div>
 
-            <div className="relative mx-auto w-full max-w-md">
-              {/* The fish now swim across the whole page; this space keeps the sample chips in the hero. */}
-              <div className="relative h-[26rem]" aria-hidden="true" />
-              <TelemetryChip icon={Thermometer} label="Temp" value="26.4°C" duration="4s" iconClassName="text-emerald-300" className="right-2 top-2" />
-              <TelemetryChip icon={Droplets} label="Level" value="85%" duration="5s" iconClassName="text-teal-200" className="left-0 top-1/3" />
-              <TelemetryChip icon={TriangleAlert} label="Alert" value="1 Warning" duration="4.5s" iconClassName="text-amber-300" className="bottom-8 right-6" />
+            <div className="w-full">
+              <Image
+                src={`/landing/${HERO_SCREENSHOT.file}.webp`}
+                alt={HERO_SCREENSHOT.alt}
+                width={1440}
+                height={900}
+                sizes="(min-width: 1024px) 560px, 100vw"
+                loading="eager"
+                className="h-auto w-full rounded-xl border border-teal-100/20 shadow-2xl shadow-slate-950/50"
+              />
               <p className="mt-4 text-center text-xs text-slate-100 [text-shadow:0_1px_8px_rgba(8,33,43,0.9)]">
-                Tap the water anywhere to feed the fish, or{' '}
+                Screenshot with demo data. Tap the water to feed the fish, or{' '}
                 <button type="button" onClick={() => feedLandingFish()} className={`rounded font-semibold text-teal-200 underline underline-offset-2 ${focusRing}`}>drop food</button>.
-                {' '}Values shown are samples.
               </p>
             </div>
           </div>
@@ -190,7 +171,7 @@ export default function Landing({ onGetStarted }: { onGetStarted: () => void }) 
                 { icon: Cpu, title: 'Intelligent Automation', desc: 'Rule-based automation for feeding, lighting, and filtration with bioload-based fish classification.' },
                 { icon: Bell, title: 'Alert & Notification', desc: 'Instant warnings for abnormal conditions, system risks, and power outage detection.' },
                 { icon: BarChart3, title: 'Data Logging & Reports', desc: 'Historical data analysis, interactive charts, and exportable CSV reports for long-term management.' },
-                { icon: ShieldCheck, title: 'User Management', desc: 'Role-based access control with Admin, Operator, and Viewer permissions.' },
+                { icon: ShieldCheck, title: 'User Management', desc: 'Role-based access control for Platform Admins, Organization Owners, and Caretakers.' },
                 { icon: Smartphone, title: 'Mobile Accessible', desc: 'Monitor and control your aquariums anytime, anywhere through web and mobile.' },
               ].map((feature) => {
                 const Icon = feature.icon;
@@ -256,19 +237,17 @@ export default function Landing({ onGetStarted }: { onGetStarted: () => void }) 
           </div>
         </section>
 
+        <LandingSections onOpenApp={onGetStarted} />
+
         <section id="team" className="scroll-mt-24 px-4 py-20 sm:px-6">
           <div className="mx-auto max-w-4xl">
             <SectionHeading
               eyebrow="The people"
               title="Development Team"
-              description="BS Information Technology • Institute of Computing • DNSC"
+              description={`BS Information Technology • ${SCHOOL}`}
             />
             <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-              {[
-                { name: 'Dennis Mark L. Jamero', role: 'Lead Developer', initials: 'DM' },
-                { name: 'Wendyl Ziv S. Arellano', role: 'Backend Developer', initials: 'WA' },
-                { name: 'Gian Carlo R. Marin', role: 'IoT & Hardware', initials: 'GM' },
-              ].map((member) => (
+              {TEAM_MEMBERS.map((member) => (
                 <div key={member.name} className={`${glassCardClassName} p-6 text-center`}>
                   <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-teal-500/20 ring-1 ring-teal-300/30">
                     <span className="text-lg font-bold text-white">{member.initials}</span>
@@ -291,9 +270,9 @@ export default function Landing({ onGetStarted }: { onGetStarted: () => void }) 
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <div className={`${glassCardClassName} space-y-6 p-6`}>
                 {[
-                  { icon: MapPin, title: 'Location', value: 'Davao del Norte State College, Panabo City' },
-                  { icon: Mail, title: 'Email', value: 'smartaqua.pro@dnsc.edu.ph' },
-                  { icon: Phone, title: 'Phone', value: '09912879123' },
+                  { icon: MapPin, title: 'Location', value: CONTACT.location },
+                  { icon: Mail, title: 'Email', value: CONTACT.email },
+                  { icon: Phone, title: 'Phone', value: CONTACT.phone },
                 ].map((item) => {
                   const Icon = item.icon;
 
@@ -312,14 +291,22 @@ export default function Landing({ onGetStarted }: { onGetStarted: () => void }) 
               </div>
               <div className={`${glassCardClassName} p-6`}>
                 <h3 className="mb-4 text-lg font-semibold text-white">Send a Message</h3>
-                <div className="space-y-3">
-                  <input type="text" aria-label="Your Name" placeholder="Your Name" className={fieldClassName} />
-                  <input type="email" aria-label="Your Email" placeholder="Your Email" className={fieldClassName} />
-                  <textarea aria-label="Your Message" placeholder="Your Message" rows={4} className={`${fieldClassName} resize-none`} />
-                  <button type="button" className={`${primaryButtonClassName} w-full py-2.5 text-sm`}>
+                <form
+                  className="space-y-3"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    const data = new FormData(event.currentTarget);
+                    const body = `${data.get('message')}\n\n${data.get('name')} (${data.get('email')})`;
+                    window.location.href = `mailto:${CONTACT.email}?subject=${encodeURIComponent(`${PROJECT_NAME} inquiry`)}&body=${encodeURIComponent(body)}`;
+                  }}
+                >
+                  <input name="name" required type="text" aria-label="Your Name" placeholder="Your Name" className={fieldClassName} />
+                  <input name="email" required type="email" aria-label="Your Email" placeholder="Your Email" className={fieldClassName} />
+                  <textarea name="message" required aria-label="Your Message" placeholder="Your Message" rows={4} className={`${fieldClassName} resize-none`} />
+                  <button type="submit" className={`${primaryButtonClassName} w-full py-2.5 text-sm`}>
                     Send Message
                   </button>
-                </div>
+                </form>
               </div>
             </div>
           </div>
@@ -341,16 +328,18 @@ export default function Landing({ onGetStarted }: { onGetStarted: () => void }) 
       </main>
 
       <footer className="relative z-10 border-t border-teal-100/10 bg-slate-950/70 px-4 py-8 sm:px-6">
-        <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-4 text-center md:flex-row md:text-left">
-          <div className="flex items-center gap-3">
+        <div className="mx-auto max-w-6xl space-y-5 text-center">
+          <div className="flex items-center justify-center gap-3">
             <BrandMark />
-            <span className="text-sm text-slate-200">SmartAqua Pro © 2026</span>
+            <span className="text-sm text-slate-200">{PROJECT_NAME} © {new Date().getFullYear()}</span>
           </div>
-          <div>
-            <p className="text-sm text-slate-200">Davao del Norte State College</p>
-            <p className="text-xs text-slate-300">Institute of Computing • Panabo City, Davao del Norte</p>
+          <div className="flex flex-wrap justify-center gap-x-5 gap-y-2">
+            {NAV_LINKS.map((link) => <a key={link.id} href={`#${link.id}`} className={navLinkClassName}>{link.label}</a>)}
+            <button type="button" onClick={onGetStarted} className={navLinkClassName}>Web app</button>
+            {MANUAL_URL && <a href={MANUAL_URL} target="_blank" rel="noreferrer" className={navLinkClassName}>User manual</a>}
           </div>
-          <div className="text-xs text-slate-300">BS Information Technology</div>
+          <p className="break-words text-sm text-slate-300">{CONTACT.email} • {CONTACT.phone}</p>
+          <p className="text-xs text-slate-300">{SCHOOL} • BS Information Technology</p>
         </div>
       </footer>
     </div>

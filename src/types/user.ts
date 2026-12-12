@@ -12,4 +12,6 @@ export interface UserData {
   updatedAt?: string;
   accountStatus?: UserAccountStatus;
   status?: 'online' | 'offline';
+  /** Custom claim: signed in with a temporary password (Task 1B). */
+  mustChangePassword?: boolean;
 }

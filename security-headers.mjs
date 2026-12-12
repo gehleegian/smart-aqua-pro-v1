@@ -38,7 +38,7 @@ export function contentSecurityPolicy({ dev = false, emulators = false } = {}) {
     'img-src': ["'self'", 'data:', 'blob:', 'https://*.googleapis.com'],
     'font-src': ["'self'", 'data:'],
     'connect-src': ["'self'", ...FIREBASE_HTTP, ...FIREBASE_WS, ...local],
-    'frame-src': ['https://*.firebaseapp.com', ...RECAPTCHA, ...FIREBASE_DATABASE_HTTP],
+    'frame-src': ['https://*.firebaseapp.com', 'https://drive.google.com', ...RECAPTCHA, ...FIREBASE_DATABASE_HTTP],
     'worker-src': ["'self'"],
     'manifest-src': ["'self'"],
     'media-src': ["'self'", 'blob:'],

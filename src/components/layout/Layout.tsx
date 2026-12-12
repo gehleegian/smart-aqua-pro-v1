@@ -18,6 +18,7 @@ import { refreshOrgContext } from '../../services/orgService';
 import { clearOrgContext, readPendingInvite } from '../../services/orgContext';
 import { captureTankFromUrl } from '../../services/tankFocus';
 import { refreshPushToken } from '../../services/pushService';
+import { recordAuthEvent } from '../../services/notificationsService';
 import { currentUserFactors, mfaEnabled } from '../../services/mfaService';
 import { mfaRequirement } from '../../utils/mfa';
 import MfaSettings from '../settings/MfaSettings';
@@ -26,6 +27,7 @@ import {
   EmailVerificationRequiredError,
   endUnverifiedSession,
   isAuthFlowActive,
+  loginUser,
   resolveSessionProfile,
 } from '../../services/authService';
 import type { UserData, UserRole } from '../../types/user';
@@ -34,6 +36,7 @@ import { normalizeRole } from '../../utils/roleHelpers';
 // Only the first screen (Dashboard) and the signed-out screens load up front.
 // Every other page is split into its own chunk and fetched when opened, which
 // keeps the initial download small on phones.
+const ChangeTempPassword = lazy(() => import('../../views/ChangeTempPassword'));
 const Monitoring = lazy(() => import('../../views/Monitoring'));
 const Assessment = lazy(() => import('../../views/Assessment'));
 const Recommendations = lazy(() => import('../../views/Recommendations'));
@@ -54,6 +57,7 @@ const AcceptInvite = lazy(() => import('../../views/AcceptInvite'));
 const RulesEditor = lazy(() => import('../../views/RulesEditor'));
 const Reports = lazy(() => import('../../views/Reports'));
 const AuditLog = lazy(() => import('../../views/AuditLog'));
+const Notifications = lazy(() => import('../../views/Notifications'));
 const AdminAuditLog = lazy(() => import('../../views/AuditLog').then((module) => ({ default: module.AdminAuditLog })));
 
 const pages: Record<string, React.ComponentType<{ onNavigate: (page: string) => void }>> = {
@@ -79,10 +83,31 @@ const pages: Record<string, React.ComponentType<{ onNavigate: (page: string) => 
   'admin-audit': AdminAuditLog,
   rules: RulesEditor,
   reports: Reports,
+  notifications: Notifications,
 };
 
 type AppPage = 'landing' | 'login' | 'signup' | 'app';
+
+// /?view=login opens the sign-in form directly (used by /auth/action's
+// "Back to sign in" link). The parameter is removed so a refresh behaves normally.
+function consumeLoginEntryParam(): boolean {
+  const url = new URL(window.location.href);
+  if (url.searchParams.get('view') !== 'login') return false;
+  url.searchParams.delete('view');
+  window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+  return true;
+}
 type ThemeMode = 'dark' | 'light';
+
+// Reads and strips ?page= (a notification push link). Unknown or forbidden pages fall back to the dashboard later.
+function capturePageFromUrl(): string {
+  const url = new URL(window.location.href);
+  const page = url.searchParams.get('page') ?? '';
+  if (!page) return '';
+  url.searchParams.delete('page');
+  window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+  return /^[a-z-]{1,40}$/.test(page) ? page : '';
+}
 
 const THEME_STORAGE_KEY = 'smartAquaTheme';
 
@@ -98,10 +123,11 @@ const getInitialTheme = (): ThemeMode => {
 // Sprint 3: pages follow the access role (docs/access-model.md). The rules
 // enforce the same boundaries; this only decides what is shown.
 const rolePermissions: Record<NavRole, string[]> = {
-  Admin: ['dashboard', 'organizations', 'device-inventory', 'users', 'rules', 'admin-audit', 'settings', 'support'],
-  owner: ['dashboard', 'monitoring', 'assessment', 'recommendations', 'maintenance', 'automation', 'alerts', 'datalogs', 'reports', 'aquariums', 'add-device', 'setup', 'team', 'audit', 'settings', 'support', 'invite'],
-  caretaker: ['dashboard', 'monitoring', 'assessment', 'recommendations', 'maintenance', 'alerts', 'datalogs', 'reports', 'add-device', 'setup', 'settings', 'support', 'invite'],
-  none: ['dashboard', 'add-device', 'setup', 'settings', 'support', 'invite'],
+  Admin: ['dashboard', 'organizations', 'device-inventory', 'users', 'rules', 'admin-audit', 'notifications', 'settings', 'support'],
+  owner: ['dashboard', 'monitoring', 'assessment', 'recommendations', 'maintenance', 'automation', 'alerts', 'datalogs', 'reports', 'aquariums', 'add-device', 'setup', 'team', 'audit', 'notifications', 'settings', 'support', 'invite'],
+  // 'audit' renders the Activity Logs access-denied screen for caretakers (Task 1C); it is not in their sidebar.
+  caretaker: ['dashboard', 'monitoring', 'assessment', 'recommendations', 'maintenance', 'alerts', 'datalogs', 'reports', 'add-device', 'setup', 'audit', 'notifications', 'settings', 'support', 'invite'],
+  none: ['dashboard', 'add-device', 'setup', 'notifications', 'settings', 'support', 'invite'],
 };
 // Pages that need an active (not suspended) organization's data.
 const orgDataPages = new Set(['monitoring', 'assessment', 'recommendations', 'maintenance', 'automation', 'alerts', 'datalogs', 'reports', 'aquariums', 'team', 'setup', 'audit']);
@@ -117,10 +143,15 @@ export default function Layout() {
       return 'dashboard';
     }
 
-    // A notification click opens /?tank=<id>: show that tank's dashboard.
-    if (captureTankFromUrl()) {
+    // A push click opens /?page=<page>[&tank=<id>] or /?tank=<id> (that tank's dashboard).
+    const linkedPage = capturePageFromUrl();
+    if (captureTankFromUrl() && !linkedPage) {
       localStorage.setItem('currentPage', 'dashboard');
       return 'dashboard';
+    }
+    if (linkedPage) {
+      localStorage.setItem('currentPage', linkedPage);
+      return linkedPage;
     }
     return localStorage.getItem('currentPage') || 'dashboard';
   });
@@ -142,6 +173,7 @@ export default function Layout() {
   // Memberships load before any page renders, so every query is org-scoped.
   useEffect(() => {
     const uid = user?.id;
+    if (user?.mustChangePassword) return;
     if (!user || !uid) {
       // Initial auth hydration is not logout: preserve the saved organization.
       if (!loadingAuth) clearOrgContext();
@@ -199,7 +231,7 @@ export default function Layout() {
 
         if (!firebaseUser) {
           setUser(null);
-          setAppPage('landing');
+          setAppPage(consumeLoginEntryParam() ? 'login' : 'landing');
           setCurrentPage('dashboard');
           setLoadingAuth(false);
           return;
@@ -220,6 +252,7 @@ export default function Layout() {
           role: normalizedRole,
           createdAt: userProfile.createdAt,
           status: userProfile.status,
+          mustChangePassword: userProfile.mustChangePassword,
         });
 
         setAppPage('app');
@@ -253,6 +286,8 @@ export default function Layout() {
 
   const handleLogout = async () => {
     try {
+      // Task 1C: logged while the session can still call the function.
+      await recordAuthEvent({ type: 'logout' });
       await signOut(auth);
       clearOrgContext();
       setOrgReadyFor(null);
@@ -305,6 +340,34 @@ export default function Layout() {
     }
   }, [user, orgReady, currentPage, allowedPages]);
 
+  // Task 1B: nothing else (no sidebar or header) until the temporary password is replaced.
+  if (!loadingAuth && user?.mustChangePassword) {
+    return (
+      <div className="smart-aqua-app" data-theme={theme}>
+        <Suspense fallback={<LoadingState label="Loading page..." />}>
+          <ChangeTempPassword
+            onSignOut={() => void handleLogout()}
+            onChanged={async (password) => {
+              try {
+                const profile = await loginUser(user.email, password);
+                void recordAuthEvent({ type: 'login' });
+                setCurrentPage('dashboard');
+                setUser({ ...profile, role: normalizeRole(profile.role) });
+                setAppPage('app');
+              } catch {
+                // Changed, but signing in again needs a step (for example a code): use the form.
+                await signOut(auth);
+                setLoginNotice('Password changed. Sign in with your new password.');
+                setUser(null);
+                setAppPage('login');
+              }
+            }}
+          />
+        </Suspense>
+      </div>
+    );
+  }
+
   if (loadingAuth || (user && appPage === 'app' && !orgReady)) {
     return (
       <div
@@ -338,6 +401,7 @@ export default function Layout() {
         infoMessage={loginNotice}
         verificationRequired={verificationRequired}
         onLogin={(userData) => {
+          void recordAuthEvent({ type: 'login' });
           setLoginNotice('');
           setVerificationRequired(false);
           setUser({

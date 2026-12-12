@@ -19,6 +19,10 @@ const AUTH_ERROR_MESSAGES: Record<string, string> = {
   'permission-denied':
     'Your account does not have permission to do this. Please contact your administrator.',
   unavailable: 'The service is temporarily unavailable. Please try again shortly.',
+  // Email callables (sendVerificationEmail, requestPasswordReset).
+  'functions/resource-exhausted': 'An email was sent recently. Wait a minute and try again.',
+  'functions/invalid-argument': 'Enter a valid email address.',
+  'functions/unavailable': 'The email could not be sent right now. Please try again later.',
 };
 
 export function getAuthErrorCode(error: unknown): string {

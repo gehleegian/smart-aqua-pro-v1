@@ -6,9 +6,10 @@ import AuthShell, {
   authLinkClassName,
   authSubmitClassName,
 } from '../components/auth/AuthShell';
-import { registerUser } from '../services/authService';
+import { registerUser, resendVerificationEmail } from '../services/authService';
 import { getAuthErrorMessage } from '../utils/authErrors';
 import { formatAuthRateLimitDuration, getAuthRateLimitStatus } from '../utils/authRateLimit';
+import { newPasswordError, PASSWORD_RULES_HINT } from '../utils/passwordRules';
 
 export default function Signup({
   onSignup,
@@ -26,6 +27,9 @@ export default function Signup({
   const [success, setSuccess] = useState('');
   const [loading, setLoading] = useState(false);
   const [now, setNow] = useState(() => Date.now());
+  // The account exists but the verification email did not go out.
+  const [sendFailed, setSendFailed] = useState(false);
+  const [resending, setResending] = useState(false);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -48,13 +52,9 @@ export default function Signup({
       return;
     }
 
-    if (password !== confirmPassword) {
-      setError('Passwords do not match.');
-      return;
-    }
-
-    if (password.length < 6) {
-      setError('Password must be at least 6 characters.');
+    const passwordError = newPasswordError(password, confirmPassword);
+    if (passwordError) {
+      setError(passwordError);
       return;
     }
 
@@ -69,10 +69,12 @@ export default function Signup({
       setSuccess('');
 
       const verificationEmailSent = await registerUser(name, email, password);
-      const message = verificationEmailSent
-        ? 'Account created. Check your inbox to verify your email, then sign in.'
-        : 'Account created, but the verification email could not be sent. Sign in to request a new one.';
+      if (!verificationEmailSent) {
+        setSendFailed(true);
+        return;
+      }
 
+      const message = 'Account created. Check your inbox to verify your email, then sign in.';
       setSuccess(message);
 
       setTimeout(() => {
@@ -86,7 +88,41 @@ export default function Signup({
     }
   };
 
-  const signupDisabled = loading || rateLimitStatus.blocked;
+  const handleResend = async () => {
+    setResending(true);
+    setError('');
+    try {
+      await resendVerificationEmail(email, password);
+      onSignup('Verification email sent. Check your inbox to verify your email, then sign in.');
+    } catch (err: unknown) {
+      console.error('Resend failed:', err);
+      setError("We couldn't send the email. Wait a minute, then tap Resend.");
+    } finally {
+      setResending(false);
+    }
+  };
+
+  const signupDisabled = loading || rateLimitStatus.blocked || sendFailed;
+
+  if (sendFailed) {
+    return (
+      <AuthShell onBack={onGoToLogin}>
+        <div className="space-y-5">
+          <h1 className="text-2xl font-bold text-white">Account created</h1>
+          <div role="alert" className="rounded-lg border border-amber-300/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+            {error || "We couldn't send the email. Tap Resend."}
+          </div>
+          <button type="button" onClick={() => void handleResend()} disabled={resending} className={authSubmitClassName}>
+            {resending && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+            {resending ? 'Sending...' : 'Resend'}
+          </button>
+          <p className="text-center text-sm text-slate-300">
+            <button type="button" onClick={onGoToLogin} className={authLinkClassName}>Go to sign in</button>
+          </p>
+        </div>
+      </AuthShell>
+    );
+  }
 
   return (
     <AuthShell onBack={onGoToLogin}>
@@ -167,6 +203,7 @@ export default function Signup({
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Create a password"
+              aria-describedby="signup-password-hint"
               className={`${authInputClassName} pr-12`}
             />
             <button
@@ -183,6 +220,7 @@ export default function Signup({
               )}
             </button>
           </div>
+          <p id="signup-password-hint" className="mt-2 text-xs text-slate-400">{PASSWORD_RULES_HINT}</p>
         </div>
 
         <div className="mb-6">

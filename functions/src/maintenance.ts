@@ -1,6 +1,7 @@
 import type { Firestore } from 'firebase-admin/firestore';
 import { requireAquariumMember, requireVerifiedActor, type Actor } from './aquariumAccess.js';
 import { MutationError } from './trustedMutations.js';
+import { writeAudit } from './audit.js';
 
 /**
  * FR20 maintenance logging (Sprint 4). Owners and assigned caretakers log what
@@ -117,8 +118,12 @@ export async function logMaintenance(
         maintenanceActionId: actionRef.id,
       });
     }
-    transaction.create(firestore.collection('audit_logs').doc(), {
-      actor: actor.uid,
+    writeAudit(transaction, firestore, {
+      actorUid: actor.uid,
+      actorName: performedByName,
+      actorRole: access.role,
+      module: 'maintenance',
+      description: `Logged ${type} maintenance${recommendationId ? ' for a recommendation' : ''}`,
       action: 'maintenance.log',
       target: `maintenance_actions/${actionRef.id}`,
       orgId: access.orgId,

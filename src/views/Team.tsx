@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ArrowDownCircle, ArrowUpCircle, Copy, Link2, Pencil, Trash2, UserPlus, X } from 'lucide-react';
 import { auth } from '../firebase';
+import CreateAccountForm from '../components/org/CreateAccountForm';
 import Badge from '../components/ui/Badge';
 import Button from '../components/ui/Button';
 import ConfirmModal from '../components/ui/ConfirmModal';
@@ -17,6 +18,7 @@ import {
   listTeam,
   removeMember,
   refreshOrgContext,
+  resendTempPassword,
   revokeInvite,
   setMemberRole,
   updateCaretakerAssignments,
@@ -71,6 +73,7 @@ export default function Team() {
   const [removing, setRemoving] = useState<TeamMember | null>(null);
   const [roleChange, setRoleChange] = useState<{ member: TeamMember; role: 'owner' | 'caretaker' } | null>(null);
   const me = auth.currentUser?.uid ?? '';
+  const [mode, setMode] = useState<'invite' | 'create'>('invite');
 
   const load = useCallback(async () => {
     if (!orgId) return;
@@ -140,9 +143,28 @@ export default function Team() {
 
       <Card>
         <CardHeader>
-          <h3 className="flex items-center gap-2 text-lg font-semibold text-white"><UserPlus className="h-5 w-5 text-teal-300" aria-hidden="true" /> Invite a caretaker</h3>
+          <h3 className="flex items-center gap-2 text-lg font-semibold text-white"><UserPlus className="h-5 w-5 text-teal-300" aria-hidden="true" /> Add member</h3>
         </CardHeader>
         <CardContent className="space-y-4">
+          <div className="flex gap-2" role="group" aria-label="How to add them">
+            <Button size="sm" variant={mode === 'invite' ? 'primary' : 'secondary'} aria-pressed={mode === 'invite'} onClick={() => setMode('invite')}>Invite by link</Button>
+            <Button size="sm" variant={mode === 'create' ? 'primary' : 'secondary'} aria-pressed={mode === 'create'} onClick={() => setMode('create')}>Create account</Button>
+          </div>
+          {mode === 'create' && (
+            <CreateAccountForm
+              details={() => ({ role: 'caretaker', orgId, aquariumIds: inviteTanks })}
+              onDone={(result) => {
+                setNotice(result.failed ? '' : result.message);
+                setError(result.failed ? result.message : '');
+                if (!result.failed) setInviteTanks([]);
+                // load() clears the error, so keep a failed send visible.
+                void load().then(() => { if (result.failed) setError(result.message); });
+              }}
+            >
+              <TankPicker aquariums={aquariums} selected={inviteTanks} onChange={setInviteTanks} />
+            </CreateAccountForm>
+          )}
+          {mode === 'invite' && <>
           <Input label="Their email" type="email" placeholder="name@example.com" value={email} onChange={(event) => setEmail(event.target.value)} />
           <TankPicker aquariums={aquariums} selected={inviteTanks} onChange={setInviteTanks} />
           <p className="text-xs text-slate-400">The link works once, for this email only, for 48 hours. Caretakers can monitor, send device commands and apply recommendations. They cannot edit profiles, thresholds or schedules.</p>
@@ -156,6 +178,7 @@ export default function Team() {
               <Button size="sm" variant="secondary" onClick={() => void copyLink()}><Copy className="h-3.5 w-3.5" aria-hidden="true" /> Copy link</Button>
             </div>
           )}
+          </>}
         </CardContent>
       </Card>
 
@@ -169,6 +192,7 @@ export default function Team() {
                 <p className="flex flex-wrap items-center gap-2 font-medium text-white">
                   {member.displayName}
                   <Badge variant={member.role === 'owner' ? 'info' : 'success'}>{member.role === 'owner' ? 'Owner' : 'Caretaker'}</Badge>
+                  {member.pendingPassword && <Badge variant="warning">Temporary password</Badge>}
                 </p>
                 <p className="truncate text-sm text-slate-400">{member.email ?? member.uid}</p>
                 <p className="mt-1 text-xs text-slate-400">
@@ -176,6 +200,14 @@ export default function Team() {
                 </p>
               </div>
               <div className="flex flex-wrap gap-2">
+                {member.pendingPassword?.createdBy === me && (
+                  <Button size="sm" variant="secondary" disabled={busy === `resend-${member.uid}`}
+                    onClick={() => void run(`resend-${member.uid}`, async () => {
+                      if (!(await resendTempPassword(member.uid)).emailSent) throw new Error('The password was reset, but the email could not be sent. Try again.');
+                    }, `A new temporary password was emailed to ${member.email ?? member.displayName}.`)}>
+                    Resend temporary password
+                  </Button>
+                )}
                 {member.role === 'caretaker' ? (
                   <>
                     <Button size="sm" variant="secondary" onClick={() => { setEditing(member); setEditTanks(member.aquariumIds); }}>

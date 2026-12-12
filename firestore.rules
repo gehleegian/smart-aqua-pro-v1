@@ -2,8 +2,14 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Task 1B: an account still on its temporary password can do nothing but
+    // read its own user doc (claim only, no extra get()).
+    function mustChangePassword() {
+      return request.auth.token.get('mustChangePassword', false) == true;
+    }
+
     function isSignedIn() {
-      return request.auth != null;
+      return request.auth != null && !mustChangePassword();
     }
 
     function hasProtectedAccess() {
@@ -346,6 +352,7 @@ service cloud.firestore {
         'fishWeightsG',
         'status',
         'updatedAt',
+        'updatedBy',
         'directorySchemaVersion'
       ];
     }
@@ -532,6 +539,8 @@ service cloud.firestore {
           || validFishProfile(request.resource.data))
         && (!changed.hasAny(['status']) || request.resource.data.status == 'active')
         && (!changed.hasAny(['updatedAt']) || request.resource.data.updatedAt is string)
+        // Task 1C: the editor, for the settings-change audit trigger.
+        && (!changed.hasAny(['updatedBy']) || request.resource.data.updatedBy == request.auth.uid)
         && (!changed.hasAny(['directorySchemaVersion'])
           || request.resource.data.directorySchemaVersion == 3);
     }
@@ -658,7 +667,8 @@ service cloud.firestore {
     }
 
     match /users/{uid} {
-      allow get: if hasProtectedAccess() && (request.auth.uid == uid || isAdmin());
+      allow get: if (hasProtectedAccess() && (request.auth.uid == uid || isAdmin()))
+        || (request.auth != null && request.auth.uid == uid && mustChangePassword());
       allow list: if isAdmin();
       allow create: if isSignedIn() && validUserProfileCreate(uid);
       allow update: if hasProtectedAccess()
@@ -888,9 +898,25 @@ service cloud.firestore {
       allow write: if false;
     }
 
+    // Task 1C activity logs: Platform Admin reads all, an owner their org's.
+    // Caretakers cannot read them. Written only by Cloud Functions; never
+    // updated or deleted.
     match /audit_logs/{logId} {
       allow read: if isPlatformAdmin() || isOrgOwner(resource.data.orgId);
-      allow write: if false;
+      allow create, update, delete: if false;
+    }
+
+    // Task 1C per-user inbox. Written only by Cloud Functions (notify()).
+    // The recipient reads their own and may change only read/readAt.
+    match /notifications/{notificationId} {
+      allow read: if hasProtectedAccess() && resource.data.recipientUid == request.auth.uid;
+      allow update: if hasProtectedAccess()
+        && resource.data.recipientUid == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read', 'readAt'])
+        && request.resource.data.read is bool
+        && ((request.resource.data.read == true && request.resource.data.readAt is int)
+          || (request.resource.data.read == false && request.resource.data.readAt == null));
+      allow create, delete: if false;
     }
 
     // Sprint 4 audit viewer: trusted-mutation events (role changes, account

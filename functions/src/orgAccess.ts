@@ -13,6 +13,8 @@ import {
   type SyncDependencies,
 } from './authorizationSync.js';
 import { MutationError } from './trustedMutations.js';
+import { orgOwnerUids, writeAudit, addAudit, type AuditModule, type AuditRole } from './audit.js';
+import { safeNotify, type InboxType, type NotificationSender } from './notifications.js';
 import {
   DEVICE_ID_PATTERN,
   claimCodeMatches as claimCodeMatchesRaw,
@@ -45,6 +47,8 @@ export type OrgDependencies = SyncDependencies & {
   /** HMAC pepper for claim codes. Functions secret CLAIM_CODE_PEPPER; never in git. */
   claimCodePepper: string;
   now?: () => number;
+  /** Push sender for Task 1C notifications; omitted = inbox docs only. */
+  sender?: NotificationSender | null;
 };
 
 export type OrgActor = {
@@ -115,23 +119,45 @@ function requireVerifiedEmail(actor: OrgActor) {
   return actor.email.toLowerCase();
 }
 
-function orgRef(firestore: Firestore, orgId: string) {
+export function orgRef(firestore: Firestore, orgId: string) {
   return firestore.doc(`organizations/${orgId}`);
 }
 
-function memberRef(firestore: Firestore, orgId: string, uid: string) {
+export function memberRef(firestore: Firestore, orgId: string, uid: string) {
   return firestore.doc(`organizations/${orgId}/members/${uid}`);
 }
 
 function writeAuditLog(
   transaction: Transaction,
   firestore: Firestore,
-  entry: { actor: string; action: string; target: string; orgId: string | null; details?: Record<string, unknown>; at: number }
+  entry: {
+    actor: string; actorName: string | null; actorRole: AuditRole; action: string; module: AuditModule; description: string;
+    target: string; orgId: string | null; details?: Record<string, unknown>; at: number;
+  }
 ) {
-  transaction.create(firestore.collection('audit_logs').doc(), { details: {}, ...entry });
+  const { actor, ...rest } = entry;
+  return writeAudit(transaction, firestore, { ...rest, actorUid: actor }).id;
 }
 
-function assertOrgActive(snapshot: DocumentSnapshot) {
+/** Task 1C: tell the people an org change concerns (after the change committed). */
+async function notifyOrg(
+  dependencies: OrgDependencies,
+  uids: string[],
+  input: { orgId: string; type: InboxType; title: string; body: string; page: string; aquariumId?: string; auditId: string }
+) {
+  await safeNotify({ firestore: dependencies.firestore, sender: dependencies.sender, now: dependencies.now }, uids, {
+    orgId: input.orgId,
+    type: input.type,
+    title: input.title,
+    body: input.body,
+    severity: 'info',
+    link: { page: input.page, ...(input.aquariumId ? { aquariumId: input.aquariumId } : {}) },
+    sourceAuditId: input.auditId,
+    dedupeKey: `audit:${input.auditId}`,
+  });
+}
+
+export function assertOrgActive(snapshot: DocumentSnapshot) {
   if (!snapshot.exists) throw new MutationError('not-found', 'Organization not found.');
   if (snapshot.get('status') !== 'active') {
     throw new MutationError('failed-precondition', 'This organization is suspended. Contact SmartAqua support.');
@@ -165,7 +191,7 @@ async function listMemberships(firestore: Firestore, uid: string) {
     .sort((left, right) => left.joinedAt - right.joinedAt);
 }
 
-async function syncAquariums(dependencies: OrgDependencies, aquariumIds: Iterable<string>) {
+export async function syncAquariums(dependencies: OrgDependencies, aquariumIds: Iterable<string>) {
   for (const aquariumId of new Set(aquariumIds)) {
     await syncAquariumAuthorization(dependencies, aquariumId);
   }
@@ -264,6 +290,11 @@ export async function claimDevice(
     !claimCodeMatches(dependencies.claimCodePepper, deviceId, claimCode, registry.get('claimCodeHash'))
   ) {
     await recordFailure(dependencies, actor.uid, recent);
+    await addAudit(firestore, {
+      actorUid: actor.uid, actorName: actor.email, actorRole: 'user', action: 'device.claim', module: 'device',
+      description: 'Device claim failed: invalid device ID or claim code', status: 'failed',
+      target: `device_registry/${DEVICE_ID_PATTERN.test(deviceId) ? deviceId : 'unknown'}`, orgId: null, at: clock(dependencies),
+    }).catch(() => undefined);
     throw new MutationError('invalid-argument', 'Invalid code.');
   }
   const deviceUid = readString(registry.get('deviceUid')) ?? deviceUidFor(deviceId);
@@ -318,7 +349,7 @@ export async function claimDevice(
     : firestore.collection('aquariums').doc();
   const aquariumId = aquariumRef.id;
 
-  const orgCreated = await firestore.runTransaction(async (transaction) => {
+  const { created: orgCreated, auditId: claimAuditId } = await firestore.runTransaction(async (transaction) => {
     const [registryNow, orgNow, ownerMember, aquariumNow] = await transaction.getAll(
       registryRef,
       orgRef(firestore, orgId),
@@ -383,20 +414,28 @@ export async function claimDevice(
       claimedBy: actor.uid,
       claimedAt: now,
     });
-    writeAuditLog(transaction, firestore, {
+    const auditId = writeAuditLog(transaction, firestore, {
       actor: actor.uid,
+      actorName: profile.name,
+      actorRole: 'owner',
       action: 'device.claim',
+      module: 'device',
+      description: `Claimed device ${deviceId} as "${aquariumName}"`,
       target: `device_registry/${deviceId}`,
       orgId,
       details: { aquariumId, deviceUid, orgCreated: created },
       at: now,
     });
-    return created;
+    return { created, auditId };
   });
 
   await attemptsRef(firestore, actor.uid).delete();
   await syncUserAuthorization(dependencies, actor.uid, { cascadeAquariums: false });
   await activateDeviceBinding(dependencies, aquariumId, deviceUid);
+  await notifyOrg(dependencies, await orgOwnerUids(firestore, orgId), {
+    orgId, type: 'device', title: 'Device claimed', body: `${profile.name} claimed device ${deviceId} as "${aquariumName}".`,
+    page: 'aquariums', aquariumId, auditId: claimAuditId,
+  });
   return { orgId, aquariumId, deviceId, orgCreated };
 }
 
@@ -439,6 +478,7 @@ export async function createInvite(
   }
 
   const now = clock(dependencies);
+  const actorName = (await readProfileName(firestore, actor.uid, actor.email)).name;
   const token = randomBytes(32).toString('base64url');
   const tokenHash = hashInviteToken(token);
   const inviteRef = firestore.doc(`invites/${tokenHash}`);
@@ -459,6 +499,10 @@ export async function createInvite(
     });
     writeAuditLog(transaction, firestore, {
       actor: actor.uid,
+      actorName,
+      actorRole: 'owner',
+      module: 'team',
+      description: `Invited ${email} as caretaker`,
       action: 'invite.create',
       target: `invites/${tokenHash}`,
       orgId,
@@ -468,6 +512,19 @@ export async function createInvite(
   });
   // Only the hash is stored; the token exists in this response and the link.
   return { inviteId: tokenHash, token, path: `/invite/${token}`, expiresAt };
+}
+
+/** The caretaker membership write shared by invite acceptance and createUserAccount. */
+export function writeCaretaker(
+  transaction: Transaction,
+  ref: DocumentReference,
+  aquariums: DocumentSnapshot[],
+  member: { uid: string; joinedAt: unknown; invitedBy: unknown; email: string; displayName: string } & Record<string, unknown>
+) {
+  transaction.set(ref, { ...member, role: 'caretaker' });
+  for (const aquarium of aquariums) {
+    transaction.update(aquarium.ref, { caretakerIds: FieldValue.arrayUnion(member.uid) });
+  }
 }
 
 export async function acceptInvite(
@@ -513,32 +570,35 @@ export async function acceptInvite(
     // Tanks removed from the org since the invite was created are skipped.
     const aquariums = (await readOrgAquariums(firestore, orgId, transaction)).filter((doc) => requested.has(doc.id));
 
-    transaction.set(member.ref, {
+    writeCaretaker(transaction, member.ref, aquariums, {
       uid: actor.uid,
-      role: 'caretaker',
       joinedAt: member.exists ? member.get('joinedAt') : now,
       invitedBy: invite.get('createdBy') ?? null,
       email,
       displayName: profile.name,
     });
-    for (const aquarium of aquariums) {
-      transaction.update(aquarium.ref, { caretakerIds: FieldValue.arrayUnion(actor.uid) });
-    }
     transaction.update(inviteRef, { usedAt: now, usedBy: actor.uid });
-    writeAuditLog(transaction, firestore, {
+    const auditId = writeAuditLog(transaction, firestore, {
       actor: actor.uid,
+      actorName: profile.name,
+      actorRole: 'caretaker',
       action: 'invite.accept',
+      module: 'team',
+      description: `${profile.name} joined as caretaker`,
       target: `invites/${inviteRef.id}`,
       orgId,
       details: { aquariumIds: aquariums.map((doc) => doc.id) },
       at: now,
     });
-    return { orgId, aquariumIds: aquariums.map((doc) => doc.id) };
+    return { orgId, aquariumIds: aquariums.map((doc) => doc.id), auditId };
   });
 
   await syncUserAuthorization(dependencies, actor.uid, { cascadeAquariums: false });
   await syncAquariums(dependencies, result.aquariumIds);
-  return result;
+  await notifyOrg(dependencies, [actor.uid, ...(await orgOwnerUids(firestore, result.orgId))], {
+    orgId: result.orgId, type: 'team', title: 'Member added', body: `${profile.name} joined the team as caretaker.`, page: 'team', auditId: result.auditId,
+  });
+  return { orgId: result.orgId, aquariumIds: result.aquariumIds };
 }
 
 export async function revokeInvite(dependencies: OrgDependencies, actor: OrgActor, input: { inviteId: unknown }) {
@@ -547,6 +607,7 @@ export async function revokeInvite(dependencies: OrgDependencies, actor: OrgActo
   const inviteId = requireId(input.inviteId, 'Invite', /^[0-9a-f]{64}$/);
   const inviteRef = firestore.doc(`invites/${inviteId}`);
   const now = clock(dependencies);
+  const actorName = (await readProfileName(firestore, actor.uid, actor.email)).name;
   await firestore.runTransaction(async (transaction) => {
     const invite = await transaction.get(inviteRef);
     if (!invite.exists) throw new MutationError('not-found', 'Invite not found.');
@@ -557,6 +618,10 @@ export async function revokeInvite(dependencies: OrgDependencies, actor: OrgActo
     transaction.update(inviteRef, { revokedAt: now });
     writeAuditLog(transaction, firestore, {
       actor: actor.uid,
+      actorName,
+      actorRole: 'owner',
+      module: 'team',
+      description: `Revoked the invite for ${String(invite.get('email') ?? 'a caretaker')}`,
       action: 'invite.revoke',
       target: `invites/${inviteId}`,
       orgId,
@@ -646,8 +711,13 @@ export async function removeMember(dependencies: OrgDependencies, actor: OrgActo
       }
     }
     transaction.delete(target.ref);
-    writeAuditLog(transaction, firestore, {
+    const targetName = String(target.get('displayName') ?? target.get('email') ?? uid);
+    const auditId = writeAuditLog(transaction, firestore, {
       actor: actor.uid,
+      actorName,
+      actorRole: 'owner',
+      module: 'team',
+      description: `Removed ${targetName} (${String(target.get('role'))}) from the team`,
       action: 'member.remove',
       target: `organizations/${orgId}/members/${uid}`,
       orgId,
@@ -659,12 +729,15 @@ export async function removeMember(dependencies: OrgDependencies, actor: OrgActo
       },
       at: now,
     });
-    return aquariums.map((doc) => doc.id);
+    return { aquariumIds: aquariums.map((doc) => doc.id), auditId, targetName };
   });
 
   // The member doc is gone (Firestore access ended in the commit); now RTDB.
-  await syncAquariums(dependencies, affected);
-  return { orgId, uid, removed: true, aquariumIds: affected };
+  await syncAquariums(dependencies, affected.aquariumIds);
+  await notifyOrg(dependencies, [uid, ...(await orgOwnerUids(firestore, orgId))], {
+    orgId, type: 'team', title: 'Member removed', body: `${actorName} removed ${affected.targetName} from the team.`, page: 'team', auditId: affected.auditId,
+  });
+  return { orgId, uid, removed: true, aquariumIds: affected.aquariumIds };
 }
 
 /**
@@ -699,7 +772,7 @@ export async function setMemberRole(
     assertOrgActive(org);
     if (!target.exists) throw new MutationError('not-found', 'Member not found.');
     const previous = target.get('role') as OrgRole;
-    if (previous === role) return { changed: false, aquariumIds: [] as string[], moved: [] as string[] };
+    if (previous === role) return { changed: false, aquariumIds: [] as string[], moved: [] as string[], auditId: '', targetName: '' };
 
     let aquariums: DocumentSnapshot[];
     let moved: string[] = [];
@@ -717,18 +790,28 @@ export async function setMemberRole(
       }
     }
     transaction.update(target.ref, { role, roleChangedAt: now, roleChangedBy: actor.uid });
-    writeAuditLog(transaction, firestore, {
+    const targetName = String(target.get('displayName') ?? target.get('email') ?? uid);
+    const auditId = writeAuditLog(transaction, firestore, {
       actor: actor.uid,
+      actorName,
+      actorRole: 'owner',
+      module: 'team',
+      description: `Changed ${targetName}'s role from ${previous} to ${role}`,
       action: role === 'owner' ? 'member.promote' : 'member.demote',
       target: `organizations/${orgId}/members/${uid}`,
       orgId,
       details: { from: previous, to: role, email: target.get('email') ?? null, ...(moved.length ? { movedAquariumIds: moved } : {}) },
       at: now,
     });
-    return { changed: true, aquariumIds: aquariums.map((doc) => doc.id), moved };
+    return { changed: true, aquariumIds: aquariums.map((doc) => doc.id), moved, auditId, targetName };
   });
 
   await syncAquariums(dependencies, result.aquariumIds);
+  if (result.changed) {
+    await notifyOrg(dependencies, [uid, ...(await orgOwnerUids(firestore, orgId))], {
+      orgId, type: 'team', title: 'Role changed', body: `${actorName} changed ${result.targetName}'s role to ${role}.`, page: 'team', auditId: result.auditId,
+    });
+  }
   return { orgId, uid, role, changed: result.changed, primaryOwnerMoved: result.moved };
 }
 
@@ -743,6 +826,7 @@ export async function updateCaretakerAssignments(
   const uid = requireId(input.uid, 'Member', UID_PATTERN);
   const wanted = new Set(requireIdList(input.aquariumIds, 'Aquarium'));
   const now = clock(dependencies);
+  const actorName = (await readProfileName(firestore, actor.uid, actor.email)).name;
 
   const changed = await firestore.runTransaction(async (transaction) => {
     const [org, actorMember, target] = await transaction.getAll(
@@ -775,6 +859,10 @@ export async function updateCaretakerAssignments(
     if (added.length > 0 || removed.length > 0) {
       writeAuditLog(transaction, firestore, {
         actor: actor.uid,
+        actorName,
+        actorRole: 'owner',
+        module: 'team',
+        description: `Changed ${String(target.get('displayName') ?? target.get('email') ?? uid)}'s tank assignments (+${added.length}, -${removed.length})`,
         action: 'member.assignments',
         target: `organizations/${orgId}/members/${uid}`,
         orgId,
@@ -830,6 +918,10 @@ export async function setOrganizationStatus(
     for (const member of members.docs) transaction.update(member.ref, { orgStatus: status });
     writeAuditLog(transaction, firestore, {
       actor: actor.uid,
+      actorName: actor.email,
+      actorRole: 'platform_admin',
+      module: 'organization',
+      description: `${status === 'suspended' ? 'Suspended' : 'Reactivated'} organization ${String(org.get('name') ?? orgId)}`,
       action: status === 'suspended' ? 'org.suspend' : 'org.reactivate',
       target: `organizations/${orgId}`,
       orgId,

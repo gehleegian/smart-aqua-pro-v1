@@ -10,3 +10,9 @@ test('functions copy of monitoringAssessmentCore matches the web source', () => 
   const fn = readFileSync(new URL('../../functions/src/shared/monitoringAssessmentCore.ts', import.meta.url), 'utf8');
   assert.equal(fn.replaceAll('\r\n', '\n'), web.replaceAll('\r\n', '\n'));
 });
+
+test('functions copy of passwordRules matches the web source', () => {
+  const web = readFileSync(new URL('../../src/utils/passwordRules.ts', import.meta.url), 'utf8');
+  const fn = readFileSync(new URL('../../functions/src/shared/passwordRules.ts', import.meta.url), 'utf8');
+  assert.equal(fn.replaceAll('\r\n', '\n'), web.replaceAll('\r\n', '\n'));
+});

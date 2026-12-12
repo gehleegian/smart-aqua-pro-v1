@@ -3,6 +3,7 @@ import { isCitedSource, validateRuleDraft, validateSpeciesDraft } from './shared
 import { stableStringify as stableKey } from './ruleEngine.js';
 import { MutationError } from './trustedMutations.js';
 import type { Actor } from './aquariumAccess.js';
+import { writeAudit } from './audit.js';
 
 /**
  * FR13 admin side (Sprint 4): the platform admin creates and edits rules and
@@ -41,7 +42,7 @@ export async function saveRuleConfig(
 ) {
   const { firestore } = dependencies;
   const now = dependencies.now?.() ?? Date.now();
-  await requirePlatformAdmin(firestore, actor);
+  const actorName = await requirePlatformAdmin(firestore, actor);
   const kind = readKind(input.kind);
   const id = typeof input.id === 'string' ? input.id : '';
   const validation = kind === 'rule' ? validateRuleDraft(id, input.data) : validateSpeciesDraft(id, input.data);
@@ -57,8 +58,12 @@ export async function saveRuleConfig(
     const changedKeys = [...new Set([...Object.keys(before ?? {}), ...Object.keys(validation.value)])]
       .filter((key) => stableKey(before?.[key]) !== stableKey(validation.value[key]));
     transaction.set(ref, { ...validation.value, status: 'draft', approvedBy: null, approvedAt: null, updatedAt: now, updatedBy: actor.uid });
-    transaction.create(firestore.collection('audit_logs').doc(), {
-      actor: actor.uid,
+    writeAudit(transaction, firestore, {
+      actorUid: actor.uid,
+      actorName,
+      actorRole: 'platform_admin',
+      module: 'rules',
+      description: `${before ? 'Edited' : 'Created'} ${kind} ${id}${changedKeys.length ? ` (${changedKeys.slice(0, 6).join(', ')})` : ''}`,
       action: `${kind}.${before ? 'update' : 'create'}`,
       target: `${COLLECTION[kind]}/${id}`,
       orgId: null,
@@ -93,8 +98,12 @@ export async function approveRuleConfig(
     if (!validation.ok) throw new MutationError('failed-precondition', `Fix it before approving: ${validation.errors.join(' ')}`);
     if (current.get('status') === 'approved') return { id, kind, changed: false };
     transaction.update(ref, { status: 'approved', approvedBy: approver, approvedAt: now, updatedAt: now, updatedBy: actor.uid });
-    transaction.create(firestore.collection('audit_logs').doc(), {
-      actor: actor.uid,
+    writeAudit(transaction, firestore, {
+      actorUid: actor.uid,
+      actorName: approver,
+      actorRole: 'platform_admin',
+      module: 'rules',
+      description: `Approved ${kind} ${id}`,
       action: `${kind}.approve`,
       target: `${COLLECTION[kind]}/${id}`,
       orgId: null,

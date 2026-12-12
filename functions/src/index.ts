@@ -4,7 +4,7 @@ import { getDatabase } from 'firebase-admin/database';
 import { getFirestore } from 'firebase-admin/firestore';
 import { getMessaging } from 'firebase-admin/messaging';
 import { getStorage } from 'firebase-admin/storage';
-import { onDocumentCreated, onDocumentWritten } from 'firebase-functions/v2/firestore';
+import { onDocumentCreated, onDocumentUpdated, onDocumentWritten } from 'firebase-functions/v2/firestore';
 import { logger } from 'firebase-functions';
 import { HttpsError, onCall, type CallableRequest } from 'firebase-functions/v2/https';
 import { onSchedule } from 'firebase-functions/v2/scheduler';
@@ -55,6 +55,28 @@ import {
   type NotificationSender,
 } from './notifications.js';
 import { generateReportForMember, generateScheduledReports, type ReportDependencies } from './reports/generate.js';
+import {
+  changeTempPassword as changeTempPasswordCore,
+  createUserAccount as createUserAccountCore,
+  disableExpiredTempAccounts,
+  MUST_CHANGE_MESSAGE,
+  resendTempPassword as resendTempPasswordCore,
+  type TempAccountDependencies,
+} from './tempAccounts.js';
+import { emulatorTransport, sendEmail as sendEmailCore, type SendEmailOptions } from './email/sendEmail.js';
+import { renderEmail } from './email/layout.js';
+import { AuthEventError, recordAuthEventCore } from './authEvents.js';
+import { recordAquariumSettingsChange } from './aquariumChanges.js';
+import { addAudit, orgOwnerUids } from './audit.js';
+import { safeNotify } from './notifications.js';
+import {
+  AuthEmailError,
+  checkActionLinkCore,
+  markActionLinkUsedCore,
+  requestPasswordResetCore,
+  sendVerificationEmailCore,
+  type AuthEmailDependencies,
+} from './email/authEmails.js';
 
 // Must run before any function below is defined (docs/migration-live.md §2).
 setGlobalOptions({ region: FUNCTIONS_REGION });
@@ -92,10 +114,18 @@ function assertAdminMfa(request: CallableRequest<CallableData>) {
   }
 }
 
+// Accounts still on a temporary password may only call changeTempPassword.
+function assertPasswordChanged(request: CallableRequest<CallableData>) {
+  if (request.auth?.token.mustChangePassword === true) {
+    throw new HttpsError('permission-denied', MUST_CHANGE_MESSAGE);
+  }
+}
+
 function requireCallableActor(request: CallableRequest<CallableData>): MutationActor {
   if (!request.auth) {
     throw new HttpsError('unauthenticated', 'Authentication is required.');
   }
+  assertPasswordChanged(request);
   assertAdminMfa(request);
 
   return {
@@ -125,6 +155,33 @@ function callableFailure(error: unknown): never {
 
   logger.error('Trusted mutation failed unexpectedly.', { error });
   throw new HttpsError('internal', 'The trusted operation could not be completed.');
+}
+
+// Task 1C: a prepared aquarium deletion unbinds its device: log it and tell the org's owners.
+async function recordDeviceRemoved(actorUid: string, aquariumId: string, aquarium: Record<string, unknown>, operationId: string) {
+  try {
+    const firestore = dependencies.firestore;
+    const orgId = typeof aquarium.orgId === 'string' ? aquarium.orgId : null;
+    const profile = await firestore.doc(`users/${actorUid}`).get();
+    const actorName = (profile.get('name') as string | undefined) ?? null;
+    const name = String(aquarium.name ?? aquariumId);
+    const device = typeof aquarium.deviceId === 'string' ? aquarium.deviceId : 'its device';
+    const ref = firestore.doc(`audit_logs/devrm_${operationId}`.slice(0, 1400));
+    const existing = await ref.get();
+    if (existing.exists) return;
+    await addAudit(firestore, {
+      actorUid, actorName, actorRole: profile.get('role') === 'Admin' ? 'platform_admin' : 'owner',
+      action: 'device.remove', module: 'device', description: `Removed ${name} and unbound ${device}`,
+      target: `aquariums/${aquariumId}`, orgId, details: { aquariumId, deviceId: aquarium.deviceId ?? null, operationId }, at: Date.now(),
+    }, ref);
+    const owners = orgId ? await orgOwnerUids(firestore, orgId) : typeof aquarium.ownerId === 'string' ? [aquarium.ownerId] : [];
+    await safeNotify({ firestore, sender: sender() }, owners, {
+      orgId, type: 'device', title: 'Device removed', body: `${actorName ?? 'An owner'} removed ${name} (${device}).`,
+      severity: 'info', link: { page: 'aquariums' }, sourceAuditId: ref.id, dedupeKey: `audit:${ref.id}`,
+    });
+  } catch (error) {
+    logger.error('Device removal audit failed.', { aquariumId, error: error instanceof Error ? error.message : String(error) });
+  }
 }
 
 const callableOptions = {
@@ -163,11 +220,14 @@ export const prepareAquariumDeletion = onCall<CallableData>(
   async (request) => {
     const actor = requireCallableActor(request);
     try {
+      const aquariumId = requireCallableString(request.data, 'aquariumId');
+      // Read before the deletion clears the owner fields (Task 1C device removed).
+      const before = (await dependencies.firestore.doc(`aquariums/${aquariumId}`).get()).data();
       const result = await prepareAquariumDeletionCore(
         trustedMutationDependencies,
         actor,
         {
-          aquariumId: requireCallableString(request.data, 'aquariumId'),
+          aquariumId,
           idempotencyKey: requireCallableString(request.data, 'idempotencyKey'),
         }
       );
@@ -175,6 +235,7 @@ export const prepareAquariumDeletion = onCall<CallableData>(
         actorUid: actor.uid,
         ...result,
       });
+      if (before && result.status === 'prepared') await recordDeviceRemoved(actor.uid, aquariumId, before, result.operationId);
       return result;
     } catch (error) {
       return callableFailure(error);
@@ -244,6 +305,109 @@ export const revokeUserAccount = onCall<CallableData>(
 // functions/.secret.local (gitignored). Never commit it.
 const claimCodePepper = defineSecret('CLAIM_CODE_PEPPER');
 
+// Brevo transactional email (Task 1A). Set with
+// `firebase functions:secrets:set BREVO_API_KEY`; the emulator reads
+// functions/.secret.local. The sender must be a verified Brevo sender.
+const brevoApiKey = defineSecret('BREVO_API_KEY');
+const mailFromName = defineString('SMARTAQUA_MAIL_FROM_NAME', {
+  default: 'SmartAqua Pro',
+  description: 'Display name on SmartAqua Pro emails.',
+});
+// Empty default so emulators load; sendEmail refuses to send until it is set.
+const mailFromEmail = defineString('SMARTAQUA_MAIL_FROM_EMAIL', {
+  default: '',
+  description: 'Verified Brevo sender address for SmartAqua Pro emails.',
+});
+// Base URL of the web app's /auth/action page. Only overridden for local testing.
+const appBaseUrl = defineString('SMARTAQUA_APP_URL', {
+  default: 'https://smartaqua-pro.vercel.app',
+  description: 'Public web app URL used in email action links.',
+});
+
+// Reusable sender for every SmartAqua Pro email (verification, reset, support, later temp passwords and notifications).
+function sendEmail(to: string, subject: string, html: string, text: string, options?: SendEmailOptions) {
+  // Emulator: log instead of calling Brevo; the text is kept in dev_email_outbox
+  // (closed to clients by the rules) so local testers can read a temporary password.
+  const emulator = emulatorTransport(process.env, (mail) => dependencies.firestore.collection('dev_email_outbox').add({ ...mail, createdAt: Date.now() }));
+  return sendEmailCore(
+    { apiKey: emulator ? '' : brevoApiKey.value(), fromName: mailFromName.value(), fromEmail: mailFromEmail.value().trim(), emulator },
+    to, subject, html, text, options
+  );
+}
+
+function authEmailDependencies(): AuthEmailDependencies {
+  return {
+    auth: trustedMutationDependencies.auth,
+    firestore: dependencies.firestore,
+    send: (to, subject, html, text) => sendEmail(to, subject, html, text),
+    appBaseUrl: appBaseUrl.value(),
+  };
+}
+
+function authEmailFailure(error: unknown): never {
+  if (error instanceof HttpsError) throw error;
+  if (error instanceof AuthEmailError) throw new HttpsError(error.code, error.message);
+  logger.error('Auth email failed unexpectedly.', { error: error instanceof Error ? error.message : String(error) });
+  throw new HttpsError('internal', 'The email could not be sent.');
+}
+
+const emailCallableOptions = { ...callableOptions, secrets: [brevoApiKey] };
+
+// Signed-in, not yet verified. Contract (web + mobile): no input;
+// returns { status: 'sent' | 'already-verified' }.
+export const sendVerificationEmail = onCall<CallableData>(emailCallableOptions, async (request) => {
+  if (!request.auth) throw new HttpsError('unauthenticated', 'Authentication is required.');
+  if (request.auth.token.principalType === 'device') {
+    throw new HttpsError('permission-denied', 'Devices cannot call this operation.');
+  }
+  assertPasswordChanged(request);
+  try {
+    const result = await sendVerificationEmailCore(authEmailDependencies(), {
+      uid: request.auth.uid,
+      email: typeof request.auth.token.email === 'string' ? request.auth.token.email : null,
+      emailVerified: request.auth.token.email_verified === true,
+    });
+    logger.info('sendVerificationEmail completed.', { actorUid: request.auth.uid, status: result.status });
+    return result;
+  } catch (error) {
+    return authEmailFailure(error);
+  }
+});
+
+// No auth (the link holder may be signed out). Contract: { t, oobCode } ->
+// { status: 'valid', mode } | { status: 'expired' | 'used' | 'invalid' }.
+export const checkActionLink = onCall<CallableData>(callableOptions, async (request) => {
+  assertPasswordChanged(request);
+  try {
+    return await checkActionLinkCore(authEmailDependencies(), request.data ?? {});
+  } catch (error) {
+    return authEmailFailure(error);
+  }
+});
+
+// No auth. Contract: { t, oobCode } -> { status: 'marked' | 'used' | 'invalid' }.
+export const markActionLinkUsed = onCall<CallableData>(callableOptions, async (request) => {
+  assertPasswordChanged(request);
+  try {
+    return await markActionLinkUsedCore(authEmailDependencies(), request.data ?? {});
+  } catch (error) {
+    return authEmailFailure(error);
+  }
+});
+
+// No auth. Contract (web + mobile): { email } -> always { ok: true, message }
+// unless the email is malformed (invalid-argument).
+export const requestPasswordReset = onCall<CallableData>(emailCallableOptions, async (request) => {
+  assertPasswordChanged(request);
+  try {
+    return await requestPasswordResetCore(authEmailDependencies(), request.data ?? {}, (error) => {
+      logger.error('Password reset email failed.', { error: error instanceof Error ? error.message : String(error) });
+    });
+  } catch (error) {
+    return authEmailFailure(error);
+  }
+});
+
 function requireOrgActor(request: CallableRequest<CallableData>): OrgActor {
   if (!request.auth) {
     throw new HttpsError('unauthenticated', 'Authentication is required.');
@@ -252,6 +416,7 @@ function requireOrgActor(request: CallableRequest<CallableData>): OrgActor {
   if (token.principalType === 'device') {
     throw new HttpsError('permission-denied', 'Devices cannot call this operation.');
   }
+  assertPasswordChanged(request);
   assertAdminMfa(request);
   return {
     uid: request.auth.uid,
@@ -262,7 +427,7 @@ function requireOrgActor(request: CallableRequest<CallableData>): OrgActor {
 }
 
 function orgDependencies(): OrgDependencies {
-  return { ...trustedMutationDependencies, claimCodePepper: claimCodePepper.value() };
+  return { ...trustedMutationDependencies, claimCodePepper: claimCodePepper.value(), sender: sender() };
 }
 
 function orgCallable<T>(
@@ -319,6 +484,72 @@ export const setOrganizationStatus = orgCallable('setOrganizationStatus', (deps,
   setOrganizationStatusCore(deps, actor, { orgId: data.orgId, status: data.status, reason: data.reason })
 );
 
+// ---------------------------------------------------------------------------
+// Task 1B: accounts with a temporary password (tempAccounts.ts). Web + mobile.
+// ---------------------------------------------------------------------------
+function tempAccountDependencies(): TempAccountDependencies {
+  return {
+    ...trustedMutationDependencies,
+    claimCodePepper: '',
+    sender: sender(),
+    send: (to, subject, html, text) => sendEmail(to, subject, html, text),
+    appBaseUrl: appBaseUrl.value(),
+  };
+}
+
+// { fullName, email, role: 'owner'|'caretaker', orgId?, orgName?, aquariumIds? }
+// -> { uid, orgId, expiresAt, emailSent }
+export const createUserAccount = onCall<CallableData>(emailCallableOptions, async (request) => {
+  const actor = requireOrgActor(request);
+  const data = request.data ?? {};
+  try {
+    const result = await createUserAccountCore(tempAccountDependencies(), actor, {
+      fullName: data.fullName, email: data.email, role: data.role, orgId: data.orgId, orgName: data.orgName, aquariumIds: data.aquariumIds,
+    });
+    logger.info('createUserAccount completed.', { actorUid: actor.uid, uid: result.uid, emailSent: result.emailSent });
+    return result;
+  } catch (error) {
+    return callableFailure(error);
+  }
+});
+
+// { uid } -> { uid, expiresAt, emailSent }
+export const resendTempPassword = onCall<CallableData>(emailCallableOptions, async (request) => {
+  const actor = requireOrgActor(request);
+  try {
+    const result = await resendTempPasswordCore(tempAccountDependencies(), actor, { uid: request.data?.uid });
+    logger.info('resendTempPassword completed.', { actorUid: actor.uid, uid: result.uid, emailSent: result.emailSent });
+    return result;
+  } catch (error) {
+    return callableFailure(error);
+  }
+});
+
+// { newPassword } -> { changed: true }. Refresh tokens are revoked: sign in again.
+export const changeTempPassword = onCall<CallableData>(callableOptions, async (request) => {
+  if (!request.auth) throw new HttpsError('unauthenticated', 'Authentication is required.');
+  const token = request.auth.token;
+  try {
+    const result = await changeTempPasswordCore(
+      tempAccountDependencies(),
+      { uid: request.auth.uid, mustChangePassword: token.mustChangePassword === true, authTimeMs: Number(token.auth_time) * 1000 },
+      { newPassword: request.data?.newPassword }
+    );
+    logger.info('changeTempPassword completed.', { actorUid: request.auth.uid });
+    return result;
+  } catch (error) {
+    return callableFailure(error);
+  }
+});
+
+export const expireTempAccounts = onSchedule(
+  { schedule: 'every day 03:00', timeZone: 'Asia/Manila', retryCount: 1, maxInstances: 1, timeoutSeconds: 300 },
+  async () => {
+    const result = await disableExpiredTempAccounts(tempAccountDependencies());
+    if (result.disabled) logger.info('Expired temporary accounts disabled.', result);
+  }
+);
+
 // Backup path for the RTDB access mirror: the callables above already sync
 // it before returning; these catch any write made another way.
 export const syncOrganizationAuthorizationMirror = onDocumentWritten(
@@ -357,6 +588,7 @@ export const queueSupportMessageEmail = onDocumentCreated(
   {
     document: 'support_threads/{threadId}/messages/{messageId}',
     retry: true,
+    secrets: [brevoApiKey],
   },
   async (event) => {
     const message = event.data?.data();
@@ -392,25 +624,36 @@ export const queueSupportMessageEmail = onDocumentCreated(
     const subject = readString(thread.subject) ?? 'Support request';
     const body = readString(message.body) ?? '';
 
-    await dependencies.firestore.collection('mail').doc(event.id).set({
-      to: [destination],
-      ...(ownerEmail ? { replyTo: ownerEmail } : {}),
-      message: {
-        subject: `[SmartAqua Pro Support] ${subject}`,
-        text: [
-          `From: ${ownerName}${ownerEmail ? ` <${ownerEmail}>` : ''}`,
-          `Ticket: ${event.params.threadId}`,
-          '',
-          body,
-          '',
-          'Reply from the SmartAqua Pro admin support inbox so the user receives an in-app notification.',
-        ].join('\n'),
-      },
+    // Retries must not resend: a delivery marker is written after a successful send.
+    const deliveryRef = dependencies.firestore.collection('email_deliveries').doc(event.id);
+    if ((await deliveryRef.get()).exists) return;
+
+    const lines = [
+      `From: ${ownerName}${ownerEmail ? ` <${ownerEmail}>` : ''}`,
+      `Ticket: ${event.params.threadId}`,
+    ];
+    const rendered = renderEmail({
+      heading: `Support request: ${subject}`,
+      paragraphs: [...lines, body],
+      footerNote: 'Reply from the SmartAqua Pro admin support inbox so the user receives an in-app notification.',
+    });
+    // Kept equal to the previous Trigger Email plain text body.
+    const text = [...lines, '', body, '', 'Reply from the SmartAqua Pro admin support inbox so the user receives an in-app notification.'].join('\n');
+    await sendEmail(
+      destination,
+      `[SmartAqua Pro Support] ${subject}`,
+      rendered.html,
+      text,
+      ownerEmail ? { replyTo: { email: ownerEmail, name: ownerName }, tags: ['support'] } : { tags: ['support'] }
+    );
+    await deliveryRef.set({
+      kind: 'support',
       supportThreadId: event.params.threadId,
       supportMessageId: event.params.messageId,
+      sentAt: Date.now(),
     });
 
-    logger.info('Support message queued for email delivery.', {
+    logger.info('Support message emailed.', {
       eventId: event.id,
       threadId: event.params.threadId,
       messageId: event.params.messageId,
@@ -653,7 +896,7 @@ export const logDeviceCommand = onValueWritten(
   { ref: '/devices/{aquariumId}/commands/latest', region: RTDB_TRIGGER_REGION },
   async (event) => {
     if (!event.data.after.exists()) return;
-    const result = await recordCommand({ firestore: dependencies.firestore }, event.params.aquariumId, event.data.after.val());
+    const result = await recordCommand({ firestore: dependencies.firestore, sender: sender() }, event.params.aquariumId, event.data.after.val());
     if (!result.recorded && result.reason !== 'duplicate') logger.warn('Command not logged.', { aquariumId: event.params.aquariumId, reason: result.reason });
   }
 );
@@ -664,7 +907,7 @@ export const logDeviceCommandAck = onValueWritten(
     if (!event.data.after.exists()) return;
     const command = await dependencies.database.ref(`/devices/${event.params.aquariumId}/commands/latest`).get();
     const result = await recordAck(
-      { firestore: dependencies.firestore },
+      { firestore: dependencies.firestore, sender: sender() },
       event.params.aquariumId,
       event.data.after.val(),
       command.val()
@@ -679,7 +922,7 @@ export const logDeviceCommandAck = onValueWritten(
 export const checkCommandAcks = onSchedule(
   { schedule: 'every 1 minutes', retryCount: 0, maxInstances: 1, timeoutSeconds: 50 },
   async () => {
-    const result = await markUnansweredCommands({ firestore: dependencies.firestore });
+    const result = await markUnansweredCommands({ firestore: dependencies.firestore, sender: sender() });
     if (result.marked > 0) logger.info('Commands without acknowledgement.', result);
   }
 );
@@ -718,6 +961,41 @@ export const notifyCleaningReminder = onDocumentCreated(
   }
 );
 
+// Task 1C: threshold / automation edits (direct owner writes) -> audit + notify.
+export const logAquariumSettingsChange = onDocumentUpdated(
+  { document: 'aquariums/{aquariumId}', retry: false },
+  async (event) => {
+    const result = await recordAquariumSettingsChange(
+      { firestore: dependencies.firestore, sender: sender() },
+      event.params.aquariumId,
+      event.data?.before.data(),
+      event.data?.after.data(),
+      event.id
+    );
+    if (result.logged) logger.info('Aquarium settings change logged.', { aquariumId: event.params.aquariumId });
+  }
+);
+
+// Task 1C contract (web + mobile):
+//   signed in:  { type: 'login' | 'logout' | 'password_changed' }
+//   link holder (auth optional): { type: 'email_verified' | 'password_reset_completed', t, oobCode }
+//   -> { recorded: true, auditIds: string[] } | { recorded: false, reason }
+export const recordAuthEvent = onCall<CallableData>(callableOptions, async (request) => {
+  // Sign-ins on a temporary password are still logged; every other event waits.
+  if (request.data?.type !== 'login' && request.data?.type !== 'logout') assertPasswordChanged(request);
+  try {
+    return await recordAuthEventCore(
+      { firestore: dependencies.firestore, auth: trustedMutationDependencies.auth, sender: sender() },
+      request.auth ? { uid: request.auth.uid, principalType: request.auth.token.principalType } : null,
+      request.data ?? {}
+    );
+  } catch (error) {
+    if (error instanceof AuthEventError) throw new HttpsError(error.code, error.message);
+    logger.error('recordAuthEvent failed.', { error: error instanceof Error ? error.message : String(error) });
+    throw new HttpsError('internal', 'The event could not be recorded.');
+  }
+});
+
 // FR13 admin side: rules & species editor (platform admin only, audited).
 export const saveRuleConfig = onCall<CallableData>(callableOptions, async (request) => {
   const actor = requireOrgActor(request);
@@ -743,7 +1021,7 @@ export const approveRuleConfig = onCall<CallableData>(callableOptions, async (re
 // Sprint 5: monitoring reports with PDF and CSV export (FR21)
 // ---------------------------------------------------------------------------
 function reportDependencies(): ReportDependencies {
-  return { firestore: dependencies.firestore, bucket: getStorage().bucket() };
+  return { firestore: dependencies.firestore, bucket: getStorage().bucket(), sender: sender() };
 }
 
 // On demand: owners and assigned caretakers of the tank (requireAquariumMember).

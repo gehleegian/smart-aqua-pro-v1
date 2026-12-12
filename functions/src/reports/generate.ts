@@ -5,7 +5,8 @@
 import { Timestamp, type Firestore } from 'firebase-admin/firestore';
 import { resolveLiveAquariumThresholds, selectSpeciesConfig } from '../shared/monitoringAssessmentCore.js';
 import { loadRuleConfig } from '../ruleEngine.js';
-import { requireAquariumMember, requireVerifiedActor, type Actor } from '../aquariumAccess.js';
+import { aquariumRecipients, requireAquariumMember, requireVerifiedActor, type Actor } from '../aquariumAccess.js';
+import { safeNotify, type NotificationSender } from '../notifications.js';
 import { MutationError } from '../trustedMutations.js';
 import { renderReportPdf } from './pdf.js';
 import {
@@ -33,7 +34,7 @@ export type ReportBucket = {
   file(path: string): { save(data: Buffer | string, options: { contentType: string; resumable?: boolean; metadata?: Record<string, unknown> }): Promise<unknown> };
 };
 
-export type ReportDependencies = { firestore: Firestore; bucket: ReportBucket; now?: () => number };
+export type ReportDependencies = { firestore: Firestore; bucket: ReportBucket; now?: () => number; sender?: NotificationSender | null };
 
 export type ReportResult = {
   reportId: string;
@@ -204,10 +205,22 @@ export async function generateScheduledReports(dependencies: ReportDependencies,
       continue;
     }
     try {
-      await generateReport(dependencies, aquarium.id, period, { uid: null, label: `the ${type} schedule` }, {
+      const report = await generateReport(dependencies, aquarium.id, period, { uid: null, label: `the ${type} schedule` }, {
         reportId: `${aquarium.id}_${type}_${manilaDateKey(period.start)}`,
       });
       result.generated += 1;
+      // Task 1C: the tank's owners and assigned caretakers hear about it.
+      const recipients = await aquariumRecipients(firestore, aquarium.data());
+      await safeNotify(dependencies, recipients.map((recipient) => recipient.uid), {
+        orgId,
+        type: 'report',
+        title: `${type === 'weekly' ? 'Weekly' : 'Monthly'} report ready: ${String(aquarium.get('name') ?? 'Aquarium')}`,
+        body: `The ${type} monitoring report for ${period.label} is ready to view and download.`,
+        severity: 'info',
+        link: { page: 'reports', aquariumId: aquarium.id },
+        dedupeKey: `report:${report.reportId}`,
+        data: { reportId: report.reportId },
+      });
     } catch (error) {
       result.failed.push(`${aquarium.id}: ${error instanceof Error ? error.message : String(error)}`);
     }
