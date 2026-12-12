@@ -11,11 +11,11 @@ import type { Firestore } from 'firebase-admin/firestore';
 const wave = (now: number, periodMs: number, amplitude: number) => amplitude * Math.sin((now / periodMs) * 2 * Math.PI);
 const round = (value: number) => Math.round(value * 100) / 100;
 
-/** `abnormal` tanks cycle every 30 min: 10 warning, 10 critical, 10 normal (pH only). */
+/** `abnormal` tanks cycle every 40 min: 10 warning, 10 critical, 20 normal (longer than the alert cooldown) (pH only). */
 export function demoReading(profile: unknown, now: number, startedAt: number) {
   let ph = 7.0 + wave(now, 17 * 60_000, 0.1);
   if (profile === 'abnormal') {
-    const minute = Math.floor((now - startedAt) / 60_000) % 30;
+    const minute = Math.floor((now - startedAt) / 60_000) % 40;
     if (minute < 10) ph += 0.8;
     else if (minute < 20) ph += 1.5;
   }
