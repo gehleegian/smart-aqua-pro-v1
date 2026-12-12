@@ -243,6 +243,34 @@ body {
   filter: saturate(1.08);
 }
 
+/* Landing-page sharks: the tail sweeps from where it joins the body. */
+@keyframes sharkTail {
+  0%, 100% { transform: rotate(-10deg); }
+  50% { transform: rotate(10deg); }
+}
+
+.shark-tail {
+  transform-box: fill-box;
+  transform-origin: 100% 50%;
+  animation: sharkTail 1.05s ease-in-out infinite;
+}
+
+/* Landing-page goldfish: the fan tail sweeps from the body. */
+@keyframes goldfishTail {
+  0%, 100% { transform: rotate(-12deg) scaleY(0.96); }
+  50% { transform: rotate(12deg) scaleY(1.04); }
+}
+
+.goldfish-tail {
+  transform-box: fill-box;
+  transform-origin: 0% 50%;
+  animation: goldfishTail 0.9s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shark-tail, .goldfish-tail { animation: none; }
+}
+
 /* Sprint 5 a11y: skip link, visible only when focused. */
 .skip-link {
   position: absolute;
